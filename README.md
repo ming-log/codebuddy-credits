@@ -1,5 +1,7 @@
 # CodeBuddy 积分余额 & WorkBuddy 签到（Orca 插件）
 
+![CodeBuddy 积分余额封面](assets/cover.png)
+
 在 Orca 桌面端左下角状态栏（原生“剩余”用量区域旁）显示腾讯 CodeBuddy 账户积分余额，并内置 **WorkBuddy 每日自动/手动签到**，支持 **Windows** 与 **Ubuntu** 自动读取本地登录凭证。
 
 ## 功能特性
@@ -31,10 +33,10 @@
 
 ```bash
 # 首次运行会展示权限清单与授权指纹（approval_required）
-orca plugin install ming-log/codebuddy-credits@v0.2.0
+orca plugin install ming-log/codebuddy-credits@v0.2.1
 
 # 确认权限无误后，带上 Orca 输出的指纹完成安装：
-orca plugin install ming-log/codebuddy-credits@v0.2.0 --approve <fingerprint>
+orca plugin install ming-log/codebuddy-credits@v0.2.1 --approve <fingerprint>
 ```
 
 ### 2. 通过 Orca 社区插件市场安装

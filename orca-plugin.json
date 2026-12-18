@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "codebuddy-credits",
   "name": "CodeBuddy 积分余额",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "在 Orca 左下角状态栏显示腾讯 CodeBuddy 积分余额，并支持 WorkBuddy 每日自动/手动签到（Windows 与 Ubuntu 通用）。",
   "author": {
     "name": "ming",
@@ -13,6 +13,18 @@
   "repository": "https://github.com/ming-log/codebuddy-credits",
   "homepage": "https://github.com/ming-log/codebuddy-credits#readme",
   "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "CodeBuddy 积分余额插件在 Orca 左下角状态栏显示积分余额、悬停查看签到状态以及插件设置界面"
+  },
+  "screenshots": [
+    {
+      "path": "assets/cover.png",
+      "alt": "CodeBuddy 积分余额插件在 Orca 状态栏与设置页的展示效果",
+      "caption": "左下角状态栏实时显示积分余额与悬停签到详情，设置页支持配置刷新间隔、告警阈值与自动签到",
+      "theme": "light"
+    }
+  ],
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.300"
