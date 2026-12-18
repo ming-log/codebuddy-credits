@@ -4,14 +4,15 @@
   "execution": "trusted-worker",
   "id": "codebuddy-credits",
   "name": "CodeBuddy 积分余额",
-  "version": "0.1.0",
-  "description": "在 Orca 左下角状态栏显示腾讯 CodeBuddy 积分余额，支持 Windows 与 Ubuntu 自动读取本地凭证与定时刷新。",
+  "version": "0.2.0",
+  "description": "在 Orca 左下角状态栏显示腾讯 CodeBuddy 积分余额，并支持 WorkBuddy 每日自动/手动签到（Windows 与 Ubuntu 通用）。",
   "author": {
     "name": "ming",
     "url": "https://github.com/ming-log"
   },
   "repository": "https://github.com/ming-log/codebuddy-credits",
   "homepage": "https://github.com/ming-log/codebuddy-credits#readme",
+  "icon": "assets/icon.png",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.300"
@@ -24,6 +25,9 @@
     },
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ],
   "contributes": {
@@ -35,12 +39,25 @@
         "alignment": "left",
         "tooltip": "CodeBuddy 积分余额（点击立即刷新）",
         "command": "refresh"
+      },
+      {
+        "id": "checkin",
+        "text": "CB签到",
+        "tone": "accent",
+        "alignment": "left",
+        "tooltip": "WorkBuddy 今日未签到（点击立即签到）",
+        "command": "checkin"
       }
     ],
     "commands": [
       {
         "id": "refresh",
         "title": "刷新 CodeBuddy 积分余额",
+        "when": "global"
+      },
+      {
+        "id": "checkin",
+        "title": "WorkBuddy 立即签到",
         "when": "global"
       }
     ],
@@ -78,6 +95,20 @@
         "default": "CB:",
         "maxLength": 16,
         "placeholder": "CB:"
+      },
+      {
+        "key": "autoCheckin",
+        "title": "启用 WorkBuddy 每日自动签到",
+        "description": "每天（按北京时间 0 点重置）自动检测并领取 Buddy 加油站每日签到积分。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnCheckin",
+        "title": "自动签到成功时发送桌面通知",
+        "description": "后台自动签到领取积分成功后，通过系统桌面通知提醒。",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "authFilePath",

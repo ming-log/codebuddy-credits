@@ -2,6 +2,9 @@ import type { AuthInfo } from './auth.ts'
 import { formatCredit } from './config.ts'
 
 const BILLING_PATH = '/billing/meter/get-user-resource-summary'
+const CHECKIN_STATUS_PATH = '/v2/billing/meter/checkin-activity-status'
+const DAILY_CHECKIN_PATH = '/v2/billing/meter/daily-checkin'
+export const ALREADY_CHECKED_IN_CODE = 10001
 export const DEFAULT_TIMEOUT_MS = 8000
 
 export interface FetchBalanceResult {
@@ -9,13 +12,32 @@ export interface FetchBalanceResult {
   formatted: string
 }
 
-export interface FetchBalanceOptions {
+export interface CheckinStatusResult {
+  active: boolean
+  todayCheckedIn: boolean
+  dailyCredit: number
+  todayCredit: number
+  streakDays: number
+  cumulativeDays: number
+  themeName: string | null
+}
+
+export interface DailyCheckinResult {
+  status: 'checked_in' | 'already_checked_in'
+  credit: number
+  streakDays: number
+  message: string
+}
+
+export interface ApiRequestOptions {
   fetchImpl?: typeof fetch
   timeoutMs?: number
   signal?: AbortSignal
   platform?: NodeJS.Platform
   now?: () => number
 }
+
+export type FetchBalanceOptions = ApiRequestOptions
 
 export function buildUserAgent(platform: NodeJS.Platform = process.platform): string {
   if (platform === 'win32') {
@@ -27,14 +49,20 @@ export function buildUserAgent(platform: NodeJS.Platform = process.platform): st
   return 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/1.0.0 Chrome/120 Electron/30 Safari/537.36'
 }
 
-export async function fetchCreditBalance(
+interface JsonPostResponse {
+  status: number
+  ok: boolean
+  body: Record<string, unknown> | null
+}
+
+async function postJson(
   auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
-  options: FetchBalanceOptions = {}
-): Promise<FetchBalanceResult> {
+  endpointPath: string,
+  options: ApiRequestOptions = {}
+): Promise<JsonPostResponse> {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const platform = options.platform ?? process.platform
-  const now = options.now ?? Date.now
 
   const controller = new AbortController()
   let timedOut = false
@@ -57,7 +85,7 @@ export async function fetchCreditBalance(
   }, timeoutMs)
 
   const origin = `https://${auth.domain}`
-  const url = `${origin}${BILLING_PATH}`
+  const url = `${origin}${endpointPath}`
 
   try {
     const response = await fetchImpl(url, {
@@ -78,51 +106,25 @@ export async function fetchCreditBalance(
     if (response.status === 401 || response.status === 403) {
       throw new Error('登录凭证已过期或无权限，请重新登录 CodeBuddy')
     }
-    if (!response.ok) {
-      throw new Error(`计费接口返回 HTTP ${response.status}`)
-    }
 
-    let payload: unknown
+    let parsed: Record<string, unknown> | null = null
     try {
-      payload = await response.json()
+      const raw = await response.json()
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>
+      }
     } catch {
-      throw new Error('计费接口返回了无法解析的 JSON')
-    }
-
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      throw new Error('计费接口响应结构异常')
-    }
-
-    const body = payload as Record<string, unknown>
-    if (body.code !== 0) {
-      const expiredHint =
-        auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
-      throw new Error(`计费接口错误 code=${String(body.code)}${expiredHint}`)
-    }
-
-    const data =
-      body.data && typeof body.data === 'object' && !Array.isArray(body.data)
-        ? (body.data as Record<string, unknown>)
-        : null
-    const rawCredits = data?.TotalCredits
-    const credits =
-      typeof rawCredits === 'number'
-        ? rawCredits
-        : typeof rawCredits === 'string' && rawCredits.trim().length > 0
-          ? Number(rawCredits)
-          : Number.NaN
-
-    if (!Number.isFinite(credits)) {
-      throw new Error('计费接口未返回有效的 TotalCredits 数值')
+      parsed = null
     }
 
     return {
-      credits,
-      formatted: formatCredit(credits)
+      status: response.status,
+      ok: response.ok,
+      body: parsed
     }
   } catch (err) {
     if (timedOut) {
-      throw new Error(`请求计费接口超时 (${Math.round(timeoutMs / 1000)}s)`)
+      throw new Error(`请求接口超时 (${Math.round(timeoutMs / 1000)}s)`)
     }
     if (err instanceof Error) {
       throw err
@@ -133,5 +135,166 @@ export async function fetchCreditBalance(
     if (options.signal) {
       options.signal.removeEventListener('abort', onExternalAbort)
     }
+  }
+}
+
+function toFiniteNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const num = Number(value)
+    if (Number.isFinite(num)) {
+      return num
+    }
+  }
+  return fallback
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+export async function fetchCreditBalance(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: FetchBalanceOptions = {}
+): Promise<FetchBalanceResult> {
+  const now = options.now ?? Date.now
+  const res = await postJson(auth, BILLING_PATH, options)
+
+  if (!res.ok) {
+    throw new Error(`计费接口返回 HTTP ${res.status}`)
+  }
+  if (!res.body) {
+    throw new Error('计费接口返回了无法解析的 JSON')
+  }
+
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`计费接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+
+  const data = asObject(res.body.data)
+  const rawCredits = data?.TotalCredits
+  const credits =
+    typeof rawCredits === 'number'
+      ? rawCredits
+      : typeof rawCredits === 'string' && rawCredits.trim().length > 0
+        ? Number(rawCredits)
+        : Number.NaN
+
+  if (!Number.isFinite(credits)) {
+    throw new Error('计费接口未返回有效的 TotalCredits 数值')
+  }
+
+  return {
+    credits,
+    formatted: formatCredit(credits)
+  }
+}
+
+export async function fetchCheckinStatus(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<CheckinStatusResult> {
+  const now = options.now ?? Date.now
+  const res = await postJson(auth, CHECKIN_STATUS_PATH, options)
+
+  if (!res.ok) {
+    throw new Error(`签到状态接口返回 HTTP ${res.status}`)
+  }
+  if (!res.body) {
+    throw new Error('签到状态接口返回了无法解析的 JSON')
+  }
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`签到状态接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+
+  const data = asObject(res.body.data)
+  if (!data) {
+    throw new Error('签到状态接口缺少 data 字段')
+  }
+
+  const themeName =
+    typeof data.theme_name === 'string' && data.theme_name.trim().length > 0
+      ? data.theme_name.trim()
+      : null
+
+  return {
+    active: Boolean(data.active),
+    todayCheckedIn: Boolean(data.today_checked_in),
+    dailyCredit: toFiniteNumber(data.daily_credit, 0),
+    todayCredit: toFiniteNumber(data.today_credit, 0),
+    streakDays: Math.max(0, Math.round(toFiniteNumber(data.streak_days, 0))),
+    cumulativeDays: Math.max(0, Math.round(toFiniteNumber(data.cumulative_days, 0))),
+    themeName
+  }
+}
+
+export async function submitDailyCheckin(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<DailyCheckinResult> {
+  const now = options.now ?? Date.now
+  const res = await postJson(auth, DAILY_CHECKIN_PATH, options)
+
+  // Already checked in returns HTTP 400 with JSON code === 10001
+  if (res.body && res.body.code === ALREADY_CHECKED_IN_CODE) {
+    const msg =
+      typeof res.body.msg === 'string' && res.body.msg.trim().length > 0
+        ? res.body.msg.trim()
+        : '今天已签到，请明天再来'
+    return {
+      status: 'already_checked_in',
+      credit: 0,
+      streakDays: 0,
+      message: msg
+    }
+  }
+
+  if (!res.ok) {
+    const serverMsg =
+      typeof res.body?.msg === 'string' && res.body.msg.trim().length > 0
+        ? ` (${res.body.msg.trim()})`
+        : ''
+    throw new Error(`签到接口返回 HTTP ${res.status}${serverMsg}`)
+  }
+  if (!res.body) {
+    throw new Error('签到接口返回了无法解析的 JSON')
+  }
+
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    const serverMsg =
+      typeof res.body.msg === 'string' && res.body.msg.trim().length > 0
+        ? ` ${res.body.msg.trim()}`
+        : ''
+    throw new Error(`签到接口错误 code=${String(res.body.code)}${serverMsg}${expiredHint}`)
+  }
+
+  const data = asObject(res.body.data)
+  const credit = toFiniteNumber(data?.credit ?? data?.today_credit ?? data?.daily_credit, 0)
+  const streakDays = Math.max(0, Math.round(toFiniteNumber(data?.streak_days, 0)))
+
+  const parts: string[] = []
+  if (credit > 0) {
+    parts.push(`+${formatCredit(credit)} 积分`)
+  }
+  if (streakDays > 0) {
+    parts.push(`连续 ${streakDays} 天`)
+  }
+  const detail = parts.length > 0 ? `：${parts.join('，')}` : ''
+
+  return {
+    status: 'checked_in',
+    credit,
+    streakDays,
+    message: `签到成功${detail}`
   }
 }

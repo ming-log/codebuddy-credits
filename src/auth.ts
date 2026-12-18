@@ -4,13 +4,8 @@ import path from 'node:path'
 
 export const DEFAULT_DOMAIN = 'www.codebuddy.cn'
 
-const AUTH_RELATIVE_SEGMENTS = [
-  'CodeBuddyExtension',
-  'Data',
-  'Public',
-  'auth',
-  'Tencent-Cloud.coding-copilot.info'
-] as const
+const AUTH_DIR_SEGMENTS = ['CodeBuddyExtension', 'Data', 'Public', 'auth'] as const
+const AUTH_FILENAMES = ['Tencent-Cloud.coding-copilot.info', 'workbuddy-desktop.info'] as const
 
 export interface AuthInfo {
   accessToken: string
@@ -54,35 +49,38 @@ export function getCandidateAuthPaths(options: ResolveAuthPathOptions = {}): str
   }
 
   const rawCandidates: string[] = []
+  const pushForBase = (...baseSegments: string[]) => {
+    for (const filename of AUTH_FILENAMES) {
+      rawCandidates.push(pathImpl.join(...baseSegments, ...AUTH_DIR_SEGMENTS, filename))
+    }
+  }
 
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA?.trim()
     if (localAppData) {
-      rawCandidates.push(pathImpl.join(localAppData, ...AUTH_RELATIVE_SEGMENTS))
+      pushForBase(localAppData)
     }
     if (homeDir) {
-      rawCandidates.push(pathImpl.join(homeDir, 'AppData', 'Local', ...AUTH_RELATIVE_SEGMENTS))
+      pushForBase(homeDir, 'AppData', 'Local')
     }
   } else if (platform === 'darwin') {
     if (homeDir) {
-      rawCandidates.push(
-        pathImpl.join(homeDir, 'Library', 'Application Support', ...AUTH_RELATIVE_SEGMENTS)
-      )
+      pushForBase(homeDir, 'Library', 'Application Support')
     }
     const xdgDataHome = env.XDG_DATA_HOME?.trim()
     if (xdgDataHome) {
-      rawCandidates.push(pathImpl.join(xdgDataHome, ...AUTH_RELATIVE_SEGMENTS))
+      pushForBase(xdgDataHome)
     }
     if (homeDir) {
-      rawCandidates.push(pathImpl.join(homeDir, '.local', 'share', ...AUTH_RELATIVE_SEGMENTS))
+      pushForBase(homeDir, '.local', 'share')
     }
   } else {
     const xdgDataHome = env.XDG_DATA_HOME?.trim()
     if (xdgDataHome) {
-      rawCandidates.push(pathImpl.join(xdgDataHome, ...AUTH_RELATIVE_SEGMENTS))
+      pushForBase(xdgDataHome)
     }
     if (homeDir) {
-      rawCandidates.push(pathImpl.join(homeDir, '.local', 'share', ...AUTH_RELATIVE_SEGMENTS))
+      pushForBase(homeDir, '.local', 'share')
     }
   }
 

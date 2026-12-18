@@ -1,6 +1,9 @@
 export const STATUS_BAR_ITEM_ID = 'balance'
+export const CHECKIN_STATUS_BAR_ITEM_ID = 'checkin'
 export const REFRESH_COMMAND_ID = 'refresh'
+export const CHECKIN_COMMAND_ID = 'checkin'
 export const STORAGE_CACHE_KEY = 'lastBalance'
+export const STORAGE_CHECKIN_KEY = 'checkinState'
 
 export type StatusTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
@@ -9,6 +12,8 @@ export interface PluginConfig {
   warningThreshold: number
   dangerThreshold: number
   labelPrefix: string
+  autoCheckin: boolean
+  notifyOnCheckin: boolean
   authFilePath: string
 }
 
@@ -19,11 +24,23 @@ export interface BalanceCache {
   accountName?: string
 }
 
+export interface CheckinCache {
+  /** Beijing (UTC+8) date string: YYYY-MM-DD */
+  date: string
+  checkedIn: boolean
+  active: boolean
+  credit?: number
+  streakDays?: number
+  updatedAt: number
+}
+
 export const DEFAULT_CONFIG: PluginConfig = {
   refreshIntervalSeconds: 60,
   warningThreshold: 100,
   dangerThreshold: 20,
   labelPrefix: 'CB:',
+  autoCheckin: true,
+  notifyOnCheckin: true,
   authFilePath: ''
 }
 
@@ -53,6 +70,14 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
       ? source.labelPrefix.trim().slice(0, 16)
       : DEFAULT_CONFIG.labelPrefix
 
+  const autoCheckin =
+    typeof source.autoCheckin === 'boolean' ? source.autoCheckin : DEFAULT_CONFIG.autoCheckin
+
+  const notifyOnCheckin =
+    typeof source.notifyOnCheckin === 'boolean'
+      ? source.notifyOnCheckin
+      : DEFAULT_CONFIG.notifyOnCheckin
+
   const authFilePath =
     typeof source.authFilePath === 'string' ? source.authFilePath.trim() : DEFAULT_CONFIG.authFilePath
 
@@ -61,6 +86,8 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
     warningThreshold,
     dangerThreshold,
     labelPrefix,
+    autoCheckin,
+    notifyOnCheckin,
     authFilePath
   }
 }
@@ -96,6 +123,41 @@ export function parseBalanceCache(raw: unknown): BalanceCache | null {
     : { credits, formatted, updatedAt }
 }
 
+export function parseCheckinCache(raw: unknown): CheckinCache | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const candidate = raw as Record<string, unknown>
+  if (
+    typeof candidate.date !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(candidate.date) ||
+    typeof candidate.checkedIn !== 'boolean' ||
+    typeof candidate.active !== 'boolean' ||
+    typeof candidate.updatedAt !== 'number' ||
+    !Number.isFinite(candidate.updatedAt)
+  ) {
+    return null
+  }
+
+  const credit =
+    typeof candidate.credit === 'number' && Number.isFinite(candidate.credit)
+      ? candidate.credit
+      : undefined
+  const streakDays =
+    typeof candidate.streakDays === 'number' && Number.isFinite(candidate.streakDays)
+      ? candidate.streakDays
+      : undefined
+
+  return {
+    date: candidate.date,
+    checkedIn: candidate.checkedIn,
+    active: candidate.active,
+    ...(credit !== undefined ? { credit } : {}),
+    ...(streakDays !== undefined ? { streakDays } : {}),
+    updatedAt: candidate.updatedAt
+  }
+}
+
 export function formatCredit(value: number): string {
   const rounded = Math.round(value * 100) / 100
   const normalized = Object.is(rounded, -0) ? 0 : rounded
@@ -129,15 +191,31 @@ export function formatTimestamp(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
+
+/** Returns YYYY-MM-DD in Asia/Shanghai (UTC+8), independent of host OS timezone. */
+export function getBeijingDateString(ms: number): string {
+  const shifted = new Date(ms + BEIJING_OFFSET_MS)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`
+}
+
+export function shouldShowCheckinButton(checkin: CheckinCache | null, todayDate: string): boolean {
+  return Boolean(checkin && checkin.date === todayDate && checkin.active && !checkin.checkedIn)
+}
+
 export interface TooltipOptions {
   cache: BalanceCache | null
+  checkin?: CheckinCache | null
+  todayDate?: string
   lastError: string | null
+  lastCheckinError?: string | null
   refreshing: boolean
   config: PluginConfig
 }
 
 export function buildTooltip(options: TooltipOptions): string {
-  const { cache, lastError, refreshing, config } = options
+  const { cache, checkin, todayDate, lastError, lastCheckinError, refreshing, config } = options
   const lines: string[] = []
 
   if (cache) {
@@ -156,8 +234,30 @@ export function buildTooltip(options: TooltipOptions): string {
     lines.push('CodeBuddy 积分余额: 暂无数据')
   }
 
+  if (checkin && (!todayDate || checkin.date === todayDate)) {
+    if (checkin.checkedIn) {
+      const details: string[] = []
+      if (checkin.credit && checkin.credit > 0) {
+        details.push(`+${formatCredit(checkin.credit)} 积分`)
+      }
+      if (checkin.streakDays && checkin.streakDays > 0) {
+        details.push(`连签 ${checkin.streakDays} 天`)
+      }
+      const suffix = details.length > 0 ? ` (${details.join(' · ')})` : ''
+      lines.push(`今日签到: 已签${suffix}`)
+    } else if (checkin.active) {
+      const creditHint =
+        checkin.credit && checkin.credit > 0 ? `（可领 +${formatCredit(checkin.credit)} 积分）` : ''
+      lines.push(`今日签到: 未签${creditHint}`)
+    }
+  }
+
   if (lastError) {
     lines.push(`最近刷新失败: ${lastError}`)
+  }
+
+  if (lastCheckinError) {
+    lines.push(`最近签到失败: ${lastCheckinError}`)
   }
 
   lines.push(
@@ -166,5 +266,22 @@ export function buildTooltip(options: TooltipOptions): string {
       : `自动刷新: 每 ${config.refreshIntervalSeconds} 秒 · 点击立即刷新`
   )
 
+  return lines.join('\n')
+}
+
+export function buildCheckinTooltip(options: {
+  checkin: CheckinCache | null
+  lastCheckinError: string | null
+  checkingIn: boolean
+}): string {
+  const { checkin, lastCheckinError, checkingIn } = options
+  const lines: string[] = ['WorkBuddy 每日签到']
+  if (checkin?.credit && checkin.credit > 0) {
+    lines.push(`今日可领: +${formatCredit(checkin.credit)} 积分`)
+  }
+  if (lastCheckinError) {
+    lines.push(`最近失败: ${lastCheckinError}`)
+  }
+  lines.push(checkingIn ? '正在签到...' : '点击立即签到（签完自动隐藏）')
   return lines.join('\n')
 }
