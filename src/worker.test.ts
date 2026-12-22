@@ -9,8 +9,9 @@ import {
   submitDailyCheckin
 } from './api.ts'
 import { expandHome, getCandidateAuthPaths, parseAuthSession, readCodeBuddyAuth, sanitizeDomain } from './auth.ts'
-import { ACCOUNT_IDS_KEY } from './accounts.ts'
+import { ACCOUNT_IDS_KEY, ACCOUNT_META_KEY } from './accounts.ts'
 import type { AuthInfo } from './auth.ts'
+import { parseCreditPackageResponse, summarizeCreditPackages } from './packages.ts'
 import {
   buildTooltip,
   formatCredit,
@@ -110,7 +111,7 @@ describe('multi-account management and renewal', () => {
       fetchCheckinStatus: async () => ({ ...CHECKED_IN_STATUS, todayCheckedIn: false }),
       submitDailyCheckin: async auth => {
         signins.push(auth.accountId!)
-        return { status: 'checked_in', credit: 100, streakDays: 3, message: '签到成功' }
+        return { status: 'checked_in', credit: 100, streakDays: auth.accountId === aliceId ? 3 : 5, message: '签到成功' }
       }
     })
     let worker = await mountWorker(workerModule, { host })
@@ -120,6 +121,8 @@ describe('multi-account management and renewal', () => {
     const first = await worker.request('accounts.list', {})
     assert.equal(first.accounts.length, 2)
     assert.equal(first.accounts.find(account => account.current)?.id, aliceId)
+    assert.equal(first.accounts.find(account => account.id === aliceId)?.streakDays, 3)
+    assert.equal(first.accounts.find(account => account.id === bobId)?.streakDays, 5)
     assert.equal(updatesFor(host, STATUS_BAR_ITEM_ID).at(-1)?.text, 'CBC[alice]: 1000')
     assert.ok(!JSON.stringify(first).includes(saved.refreshToken!))
     assert.equal(JSON.parse(String(host.data().secrets[`account:${bobId}`])).auth.refreshToken, `refresh-bob-${now}`)
@@ -230,6 +233,78 @@ describe('multi-account management and renewal', () => {
       accounts: [saved.session, { auth: { accessToken: 'not-saved', domain: 'example.org' } }]
     }) }))
     assert.equal(JSON.parse(String(host.data().secrets[`account:${saved.accountId}`])).account.uid, 'portable-user')
+    await worker.deactivate()
+  })
+
+  test('stores account aliases, groups and notes across restart and backups', async () => {
+    const saved = sampleAccount('meta-user', MOCK_NOW_MS)
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [saved.accountId!] },
+      secrets: { [`account:${saved.accountId}`]: JSON.stringify(saved.session) },
+      settings: { autoCheckin: false, autoRenew: false }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => saved,
+      fetchBalance: async () => ({ credits: 100, formatted: '100' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    let worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const updated = await worker.request('accounts.updateMeta', {
+      id: saved.accountId!,
+      alias: ' 主力 ',
+      group: '工作',
+      note: '第一行\n第二行'
+    })
+    const view = updated.accounts.find(account => account.id === saved.accountId)
+    assert.equal(view?.alias, '主力')
+    assert.equal(view?.group, '工作')
+    assert.equal(view?.note, '第一行\n第二行')
+    assert.equal(updatesFor(host, STATUS_BAR_ITEM_ID).at(-1)?.text, 'CBC[主力]: 100')
+    assert.equal((host.data().storage[ACCOUNT_META_KEY] as Record<string, unknown>)[saved.accountId!] !== undefined, true)
+
+    const exported = await worker.request('accounts.exportAll', {})
+    const bundle = JSON.parse(exported.data) as { metadata?: Record<string, { alias?: string; group?: string; note?: string }> }
+    assert.equal(bundle.metadata?.[saved.accountId!]?.alias, '主力')
+    assert.equal(bundle.metadata?.[saved.accountId!]?.group, '工作')
+
+    await worker.request('accounts.updateMeta', { id: saved.accountId!, alias: '', group: '', note: '' })
+    assert.equal((await worker.request('accounts.list', {})).accounts[0].alias, null)
+    const imported = await worker.request('accounts.importFile', { data: exported.data })
+    assert.equal(imported.accounts.find(account => account.id === saved.accountId)?.alias, '主力')
+
+    await worker.deactivate()
+    worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const restarted = await worker.request('accounts.list', {})
+    assert.equal(restarted.accounts.find(account => account.id === saved.accountId)?.group, '工作')
+    assert.equal(restarted.accounts.find(account => account.id === saved.accountId)?.note, '第一行\n第二行')
+    await worker.deactivate()
+  })
+
+  test('exposes package details and earliest expiry in account snapshots', async () => {
+    const account = sampleAccount('package-user', MOCK_NOW_MS)
+    const packages = summarizeCreditPackages([
+      { code: 'paid-1', name: '付费包', kind: 'paid', remaining: 100, used: 0, total: 100, expiresAt: MOCK_NOW_MS + 5 * 86400000, cycleEndsAt: null, unlimited: false },
+      { code: 'free-1', name: '赠送包', kind: 'free', remaining: 50, used: 0, total: 50, expiresAt: MOCK_NOW_MS + 2 * 86400000, cycleEndsAt: null, unlimited: false }
+    ], MOCK_NOW_MS).packages
+    const host = mockHost({ settings: { autoCheckin: false, autoRenew: false } })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => account,
+      fetchBalance: async () => ({ credits: 150, formatted: '150', packages }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const snapshot = await worker.request('accounts.list', {})
+    const view = snapshot.accounts.find(item => item.id === account.accountId)
+    assert.equal(view?.credits, 150)
+    assert.equal(view?.packages.length, 2)
+    assert.equal(view?.earliestExpiresAt, MOCK_NOW_MS + 2 * 86400000)
     await worker.deactivate()
   })
 })
@@ -489,6 +564,98 @@ describe('billing & checkin API client', () => {
     assert.equal(result.formatted, '2077.83')
   })
 
+  test('parses paid and free credit packages with cycle remaining and expiry', async () => {
+    const requests: { url: string; body: string }[] = []
+    const result = await fetchCreditBalance(
+      { accessToken: 'tok_pkg', domain: 'www.codebuddy.cn', expiresAt: null },
+      {
+        includePackages: true,
+        now: () => MOCK_NOW_MS,
+        platform: 'win32',
+        fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input)
+          const body = String(init?.body ?? '{}')
+          requests.push({ url, body })
+          if (url.endsWith('/billing/meter/get-user-resource-summary')) {
+            return new Response(JSON.stringify({ code: 0, data: { TotalCredits: '1658.35' } }), { status: 200 })
+          }
+          if (url.endsWith('/billing/meter/get-user-resource-paid-packages')) {
+            return new Response(JSON.stringify({ code: 0, data: { Accounts: [{
+              PackageName: 'Pro 月卡', PackageCode: 'TCACA_code_002_AkiJS3ZHF5',
+              CapacityRemainPrecise: '500', CapacityRemain: 500, CapacitySizePrecise: '500',
+              DeductionEndTime: MOCK_NOW_MS + 5 * 86400000, Status: 0
+            }] } }), { status: 200 })
+          }
+          if (url.endsWith('/billing/meter/get-user-resource-free-packages')) {
+            return new Response(JSON.stringify({ code: 0, data: { Accounts: [{
+              PackageName: 'Buddy AI个人体验版', PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+              CapacityRemainPrecise: '500', CapacityRemain: 500, CapacitySizePrecise: '500',
+              CycleCapacityRemainPrecise: '58.35', CycleCapacityUsedPrecise: '441.65', CycleCapacitySizePrecise: '500',
+              CycleEndTime: '2026-12-31 23:59:59', DeductionEndTime: MOCK_NOW_MS + 20 * 86400000, Status: 0
+            }] } }), { status: 200 })
+          }
+          throw new Error(`unexpected url: ${url}`)
+        }) as typeof fetch
+      }
+    )
+
+    assert.equal(requests.length, 3)
+    assert.equal(result.credits, 1658.35)
+    assert.equal(result.packages?.length, 2)
+    const paid = result.packages?.find(pkg => pkg.kind === 'paid')
+    const trial = result.packages?.find(pkg => pkg.kind === 'trial')
+    assert.equal(paid?.remaining, 500)
+    assert.equal(paid?.expiresAt, MOCK_NOW_MS + 5 * 86400000)
+    assert.equal(trial?.remaining, 58.35)
+    assert.equal(trial?.total, 500)
+    assert.equal(trial?.cycleEndsAt, Date.UTC(2026, 11, 31, 15, 59, 59))
+    assert.equal(result.packages?.[0].kind, 'paid')
+    assert.ok(requests.some(request => request.url.endsWith('paid-packages') && request.body.includes('TCACA_code_002_AkiJS3ZHF5')))
+    assert.ok(requests.some(request => request.url.endsWith('free-packages') && request.body.includes('2026-12-18 00:00:00')))
+  })
+
+  test('keeps balance when package detail fetch fails and merges duplicates', async () => {
+    const packages = summarizeCreditPackages([
+      ...parseCreditPackageResponse({ data: { Accounts: [{
+        PackageName: '重复包', PackageCode: 'TCACA_code_006_DbXS0lrypC',
+        CycleCapacityRemainPrecise: '10', CycleCapacitySizePrecise: '20',
+        DeductionEndTime: MOCK_NOW_MS + 86400000
+      }] } }, 'free', MOCK_NOW_MS),
+      ...parseCreditPackageResponse({ data: { Accounts: [{
+        PackageName: '重复包', PackageCode: 'TCACA_code_006_DbXS0lrypC',
+        CycleCapacityRemainPrecise: '5', CycleCapacitySizePrecise: '10',
+        DeductionEndTime: MOCK_NOW_MS + 86400000
+      }, {
+        PackageName: '已用完', PackageCode: 'TCACA_code_001_PqouKr6QWV',
+        CycleCapacityRemainPrecise: '0', CycleCapacitySizePrecise: '100',
+        DeductionEndTime: MOCK_NOW_MS + 86400000
+      }] } }, 'free', MOCK_NOW_MS)
+    ], MOCK_NOW_MS)
+    assert.equal(packages.packages.length, 1)
+    assert.equal(packages.packages[0].remaining, 15)
+
+    const result = await fetchCreditBalance(
+      { accessToken: 'tok_pkg', domain: 'www.codebuddy.cn', expiresAt: null },
+      {
+        includePackages: true,
+        now: () => MOCK_NOW_MS,
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input)
+          if (url.endsWith('/billing/meter/get-user-resource-summary')) {
+            return new Response(JSON.stringify({ code: 0, data: { TotalCredits: 100 } }), { status: 200 })
+          }
+          if (url.endsWith('/billing/meter/get-user-resource-paid-packages')) {
+            return new Response(JSON.stringify({ code: 0, data: { Accounts: [] } }), { status: 200 })
+          }
+          return new Response('failed', { status: 500 })
+        }) as typeof fetch
+      }
+    )
+    assert.equal(result.credits, 100)
+    assert.deepEqual(result.packages, [])
+    assert.ok(result.packagesError?.includes('HTTP 500'))
+  })
+
   test('throws clear message on expired token or non-zero code', async () => {
     await assert.rejects(
       () =>
@@ -614,7 +781,7 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
 
     const balanceUpdates = updatesFor(host, STATUS_BAR_ITEM_ID)
     assert.ok(balanceUpdates.length >= 2)
-    assert.equal(balanceUpdates[0].text, 'CBC: 1500')
+    assert.equal(balanceUpdates[0].text, 'CBC[ming]: 1500')
     const lastBalance = balanceUpdates[balanceUpdates.length - 1]
     assert.equal(lastBalance.text, 'CBC[ming]: 2077.83')
     assert.equal(lastBalance.tone, 'neutral')

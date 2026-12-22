@@ -6,7 +6,40 @@ import path from 'node:path'
 import { parseAuthSession, type AuthInfo } from './auth.ts'
 
 export const ACCOUNT_IDS_KEY = 'accountIds'
+export const ACCOUNT_META_KEY = 'accountMeta'
 export const CURRENT_ACCOUNT_KEY = 'current'
+const ACCOUNT_ID_RE = /^www\.codebuddy\.cn:[\w-]{1,128}$/
+
+export type AccountMeta = {
+  alias?: string
+  group?: string
+  note?: string
+}
+
+function cleanMetaText(value: unknown, maxLength: number, multiline: boolean): string | undefined {
+  if (typeof value !== 'string') return undefined
+  let text = value.replace(/\r\n?/g, '\n')
+  text = multiline
+    ? text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').replace(/\n{4,}/g, '\n\n\n').trim()
+    : text.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!text) return undefined
+  return Array.from(text).slice(0, maxLength).join('')
+}
+
+export function sanitizeAccountMeta(raw: unknown): AccountMeta {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as Record<string, unknown>
+    : null
+  if (!source) return {}
+  const alias = cleanMetaText(source.alias, 40, false)
+  const group = cleanMetaText(source.group, 40, false)
+  const note = cleanMetaText(source.note, 500, true)
+  return {
+    ...(alias ? { alias } : {}),
+    ...(group ? { group } : {}),
+    ...(note ? { note } : {})
+  }
+}
 
 export function accountKey(auth: AuthInfo): string {
   return auth.accountId ?? CURRENT_ACCOUNT_KEY
@@ -26,8 +59,30 @@ export class AccountVault {
   async ids(): Promise<string[]> {
     const stored = await this.orca.storage.get(ACCOUNT_IDS_KEY)
     return Array.isArray(stored)
-      ? [...new Set(stored.filter((id): id is string => typeof id === 'string' && /^www\.codebuddy\.cn:[\w-]{1,128}$/.test(id)))]
+      ? [...new Set(stored.filter((id): id is string => typeof id === 'string' && ACCOUNT_ID_RE.test(id)))]
       : []
+  }
+
+  async metaAll(): Promise<Record<string, AccountMeta>> {
+    const stored = await this.orca.storage.get(ACCOUNT_META_KEY)
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
+    const metas: Record<string, AccountMeta> = {}
+    for (const [id, raw] of Object.entries(stored as Record<string, unknown>)) {
+      if (!ACCOUNT_ID_RE.test(id)) continue
+      const meta = sanitizeAccountMeta(raw)
+      if (Object.keys(meta).length > 0) metas[id] = meta
+    }
+    return metas
+  }
+
+  async setMeta(id: string, raw: unknown): Promise<AccountMeta> {
+    if (!ACCOUNT_ID_RE.test(id)) throw new Error('当前凭证缺少账号 UID，无法保存账号信息')
+    const metas = await this.metaAll()
+    const meta = sanitizeAccountMeta(raw)
+    if (Object.keys(meta).length > 0) metas[id] = meta
+    else delete metas[id]
+    await this.orca.storage.set(ACCOUNT_META_KEY, metas)
+    return meta
   }
 
   async get(id: string): Promise<AuthInfo> {
@@ -57,6 +112,11 @@ export class AccountVault {
   async remove(id: string): Promise<void> {
     await this.orca.storage.set(ACCOUNT_IDS_KEY, (await this.ids()).filter(candidate => candidate !== id))
     await this.orca.secrets.delete(secretKey(id))
+    const metas = await this.metaAll()
+    if (metas[id]) {
+      delete metas[id]
+      await this.orca.storage.set(ACCOUNT_META_KEY, metas)
+    }
   }
 }
 

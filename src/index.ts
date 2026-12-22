@@ -1,13 +1,14 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
   AuthRejectedError, canRenewAuth, fetchCheckinStatus, fetchCreditBalance, renewAuth, shouldRenewAuth,
-  submitDailyCheckin, type ApiRequestOptions, type CheckinStatusResult,
+  submitDailyCheckin, type ApiRequestOptions, type CheckinStatusResult, type FetchBalanceOptions,
   type DailyCheckinResult, type FetchBalanceResult
 } from './api.ts'
 import { parseAuthSession, readCodeBuddyAuth, type AuthInfo, type ReadAuthOptions } from './auth.ts'
-import { AccountVault, accountKey, assertNotLoggedOut, CURRENT_ACCOUNT_KEY, isCliSessionPath, previousBackupPaths, replaceCurrentSession } from './accounts.ts'
+import { AccountVault, accountKey, assertNotLoggedOut, CURRENT_ACCOUNT_KEY, isCliSessionPath, previousBackupPaths, replaceCurrentSession, type AccountMeta } from './accounts.ts'
 import { openAccountsPanel } from './open-panel.ts'
-import type { AccountAction, AccountSnapshot } from './protocol.ts'
+import { parseStoredCreditPackages, summarizeCreditPackages, type CreditPackage } from './packages.ts'
+import type { AccountAction, AccountMetaInput, AccountSnapshot } from './protocol.ts'
 import {
   buildTooltip, CHECKIN_COMMAND_ID,
   DEFAULT_CONFIG, formatCredit, formatStatusText, getBeijingDateString, parseBalanceCache,
@@ -18,10 +19,11 @@ import {
 
 const ERROR_COOLDOWN_MS = 10 * 60 * 1000
 const ACCOUNT_STATE_KEY = 'accountStates'
+const PACKAGE_DETAIL_REFRESH_MS = 30 * 60 * 1000
 
 export interface RuntimeDeps {
   readAuth: (options?: ReadAuthOptions) => Promise<AuthInfo>
-  fetchBalance: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<FetchBalanceResult>
+  fetchBalance: (auth: AuthInfo, options?: FetchBalanceOptions) => Promise<FetchBalanceResult>
   fetchCheckinStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<CheckinStatusResult>
   submitDailyCheckin: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<DailyCheckinResult>
   renewAuth: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<AuthInfo>
@@ -65,6 +67,9 @@ interface AccountState {
   saved: boolean
   balance: BalanceCache | null
   checkin: CheckinCache | null
+  packages: CreditPackage[]
+  packagesUpdatedAt: number
+  packagesError: string | null
   balanceError: string | null
   checkinError: string | null
   renewError: string | null
@@ -76,6 +81,7 @@ interface AccountState {
 function emptyState(): AccountState {
   return {
     auth: null, saved: false, balance: null, checkin: null,
+    packages: [], packagesUpdatedAt: 0, packagesError: null,
     balanceError: null, checkinError: null, renewError: null,
     nextCheckinAttempt: 0, nextRenewAttempt: 0
   }
@@ -108,6 +114,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let queue: Promise<unknown> = Promise.resolve()
   let polling: Promise<string> | null = null
   let backupsScanned = false
+  let metas: Record<string, AccountMeta> = {}
 
   const stateFor = (id: string) => {
     let state = states.get(id)
@@ -124,19 +131,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       busy,
       message,
       accounts: [...states.entries()].filter(([id, state]) => state.saved || (id === currentId && live !== null))
-        .map(([id, state]) => ({
-          id,
-          name: state.auth?.accountName ?? state.balance?.accountName ?? (id === CURRENT_ACCOUNT_KEY ? '当前账号' : id.split(':')[1].slice(0, 8)),
-          current: live !== null && id === currentId,
-          saved: state.saved,
-          balance: state.balance?.formatted ?? null,
-          checkin: state.checkin?.date !== today ? 'unknown' : state.checkin.checkedIn ? 'checked' : state.checkin.active ? 'pending' : 'inactive',
-          expiresAt: state.auth?.expiresAt ?? null,
-          refreshExpiresAt: state.auth?.refreshExpiresAt ?? null,
-          lastRefreshTime: state.auth?.lastRefreshTime ?? null,
-          canRenew: state.saved && state.auth !== null && canRenewAuth(state.auth),
-          error: state.renewError ?? state.checkinError ?? state.balanceError
-        }))
+        .map(([id, state]) => {
+          const packages = summarizeCreditPackages(state.packages, deps.now())
+          const meta = metas[id]
+          return {
+            id,
+            name: state.auth?.accountName ?? state.balance?.accountName ?? (id === CURRENT_ACCOUNT_KEY ? '当前账号' : id.split(':')[1].slice(0, 8)),
+            alias: meta?.alias ?? null,
+            group: meta?.group ?? null,
+            note: meta?.note ?? null,
+            current: live !== null && id === currentId,
+            saved: state.saved,
+            balance: state.balance?.formatted ?? null,
+            credits: state.balance?.credits ?? null,
+            packages: packages.packages,
+            earliestExpiresAt: packages.earliestExpiresAt,
+            checkin: state.checkin?.date !== today ? 'unknown' : state.checkin.checkedIn ? 'checked' : state.checkin.active ? 'pending' : 'inactive',
+            streakDays: state.checkin?.date === today ? state.checkin.streakDays ?? null : null,
+            expiresAt: state.auth?.expiresAt ?? null,
+            refreshExpiresAt: state.auth?.refreshExpiresAt ?? null,
+            lastRefreshTime: state.auth?.lastRefreshTime ?? null,
+            canRenew: state.saved && state.auth !== null && canRenewAuth(state.auth),
+            error: state.renewError ?? state.checkinError ?? state.balanceError ?? state.packagesError
+          }
+        })
     }
   }
 
@@ -146,10 +164,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const today = getBeijingDateString(deps.now())
     const view = snapshot()
     const balanceText = current.balance?.formatted ?? '--'
-    const accountName = current.auth?.accountName ?? current.balance?.accountName
+    const accountName = metas[currentId]?.alias ?? current.auth?.accountName ?? current.balance?.accountName
     const tooltip = buildTooltip({
       cache: current.balance, checkin: current.checkin, todayDate: today,
-      lastError: liveError ?? current.balanceError ?? current.renewError,
+      lastError: liveError ?? current.balanceError ?? current.renewError ?? current.packagesError,
       lastCheckinError: current.checkinError, refreshing: busy, config
     })
     try {
@@ -170,7 +188,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const entries = [...states.entries()].filter(([id, state]) => id === currentId || state.saved)
     try {
       await orca.storage.set(ACCOUNT_STATE_KEY, Object.fromEntries(entries.map(([id, state]) =>
-        [id, { balance: state.balance ? { ...state.balance } : null, checkin: state.checkin ? { ...state.checkin } : null }]
+        [id, {
+          balance: state.balance ? { ...state.balance } : null,
+          checkin: state.checkin ? { ...state.checkin } : null,
+          packages: state.packages.map(pkg => ({ ...pkg })),
+          packagesUpdatedAt: state.packagesUpdatedAt
+        }]
       )))
       const current = stateFor(currentId)
       await orca.storage.set(STORAGE_CACHE_KEY, current.balance ? { ...current.balance } : null)
@@ -278,14 +301,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  const refreshBalance = async (state: AccountState): Promise<boolean> => {
+  const refreshBalance = async (state: AccountState, forcePackages = false): Promise<boolean> => {
     if (!state.auth) return false
     try {
-      const balance = await deps.fetchBalance(state.auth, requestOptions)
+      const includePackages = forcePackages || state.packagesUpdatedAt === 0 || deps.now() - state.packagesUpdatedAt >= PACKAGE_DETAIL_REFRESH_MS
+      const balance = await deps.fetchBalance(state.auth, { ...requestOptions, includePackages })
       state.balance = {
-        ...balance, updatedAt: deps.now(),
+        credits: balance.credits, formatted: balance.formatted, updatedAt: deps.now(),
         ...(state.auth.accountName ? { accountName: state.auth.accountName } : {})
       }
+      if (balance.packages && (!balance.packagesError || balance.packages.length > 0)) {
+        state.packages = balance.packages
+        state.packagesUpdatedAt = deps.now()
+        state.packagesError = null
+      }
+      if (balance.packagesError) state.packagesError = balance.packagesError
       state.balanceError = null
       return false
     } catch (error) {
@@ -320,13 +350,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       state.checkin = {
         date: today, active: status.active, checkedIn, updatedAt: deps.now(),
         ...(credit > 0 ? { credit } : {}),
-        ...(streakDays > 0 ? { streakDays } : {})
+        streakDays: Math.max(0, Math.round(streakDays))
       }
       state.checkinError = null
       state.nextCheckinAttempt = 0
       if (awarded) {
         await persist()
-        await refreshBalance(state)
+        await refreshBalance(state, true)
         if (!manual && config.notifyOnCheckin && !disposed) {
           try {
             await orca.host.call('notifications.show', {
@@ -345,17 +375,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  const cycle = async () => {
+  const cycle = async (forcePackages = false) => {
     await scanAccounts()
     for (const [id, state] of states) {
       if (disposed) break
       if (!state.auth) continue
       await refreshCredentials(id, state, false)
       if (disposed) break
-      const rejected = await refreshBalance(state)
+      const rejected = await refreshBalance(state, forcePackages)
       if (rejected && !disposed && config.autoRenew && state.saved && state.auth && canRenewAuth(state.auth) && state.nextRenewAttempt <= deps.now()) {
         await refreshCredentials(id, state, true)
-        await refreshBalance(state)
+        await refreshBalance(state, true)
       }
       await checkinAccount(state, false)
     }
@@ -394,9 +424,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return run
   }
 
-  const runPoll = (): Promise<string> => {
+  const runPoll = (forcePackages = false): Promise<string> => {
     if (polling) return polling
-    polling = enqueue(cycle).catch(error => {
+    polling = enqueue(() => cycle(forcePackages)).catch(error => {
       message = safeError(error)
       return `刷新失败: ${message}`
     }).finally(() => { polling = null })
@@ -413,7 +443,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const performAction = async (input: AccountAction) => {
     if (input.action === 'refresh') {
       message = null
-      return cycle()
+      return cycle(true)
     }
     await scanAccounts()
     if (input.action === 'save') {
@@ -443,6 +473,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         case 'remove':
           if (!state.saved) throw new Error('账号尚未保存')
           await vault.remove(id)
+          delete metas[id]
           message = '已移除保存的账号'
           break
         case 'switch':
@@ -488,6 +519,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const state = stateFor(id)
         state.balance = parseBalanceCache(raw.balance)
         state.checkin = parseCheckinCache(raw.checkin)
+        state.packages = parseStoredCreditPackages(raw.packages)
+        state.packagesUpdatedAt = typeof raw.packagesUpdatedAt === 'number' && Number.isFinite(raw.packagesUpdatedAt)
+          ? raw.packagesUpdatedAt
+          : 0
       }
     } else {
       const legacy = stateFor(CURRENT_ACCOUNT_KEY)
@@ -495,6 +530,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       legacy.checkin = parseCheckinCache(await orca.storage.get(STORAGE_CHECKIN_KEY))
     }
   } catch (error) { orca.log(`读取缓存失败: ${safeError(error)}`) }
+  try { metas = await vault.metaAll() } catch (error) { orca.log(`读取账号信息失败: ${safeError(error)}`) }
+  try { await scanAccounts() } catch (error) { orca.log(`扫描账号失败: ${safeError(error)}`) }
 
   disposables.push(
     orca.settings.onDidChange(() => {
@@ -504,7 +541,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         catch (error) { orca.log(safeError(error)) }
       })()
     }),
-    orca.commands.register(REFRESH_COMMAND_ID, () => runPoll()),
+    orca.commands.register(REFRESH_COMMAND_ID, () => runPoll(true)),
     orca.commands.register(CHECKIN_COMMAND_ID, () => manualCheckin()),
     orca.commands.register('open-accounts', async (_args, { signal }) => {
       try {
@@ -529,10 +566,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const accounts = []
       for (const id of ids) accounts.push((await vault.get(id)).session)
       if (accounts.length === 0) throw new Error('没有已保存的账号可导出')
+      const allMeta = await vault.metaAll()
+      const metadata: Record<string, AccountMeta> = {}
+      for (const id of ids) if (allMeta[id]) metadata[id] = allMeta[id]
       const date = new Date(deps.now()).toISOString().slice(0, 10)
       return {
         fileName: `codebuddy-accounts-${date}.json`,
-        data: JSON.stringify({ format: 'codebuddy-account-backup', version: 1, accounts }, null, 2)
+        data: JSON.stringify({
+          format: 'codebuddy-account-backup',
+          version: 1,
+          accounts,
+          ...(Object.keys(metadata).length > 0 ? { metadata } : {})
+        }, null, 2)
       }
     }),
     orca.panels.handle('accounts.importFile', async input => {
@@ -553,9 +598,38 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (imported.some(auth => auth.domain !== 'www.codebuddy.cn' || !auth.session)) {
         throw new Error('备份文件包含不支持的账号凭证')
       }
-      for (const auth of imported) await vault.save(auth)
+      const importedMeta = object?.format === 'codebuddy-account-backup' && object.version === 1 &&
+        object.metadata && typeof object.metadata === 'object' && !Array.isArray(object.metadata)
+        ? object.metadata as Record<string, unknown>
+        : null
+      for (const auth of imported) {
+        await vault.save(auth)
+        if (auth.accountId && importedMeta && Object.prototype.hasOwnProperty.call(importedMeta, auth.accountId)) {
+          const savedMeta = await vault.setMeta(auth.accountId, importedMeta[auth.accountId])
+          if (Object.keys(savedMeta).length > 0) metas[auth.accountId] = savedMeta
+          else delete metas[auth.accountId]
+        }
+      }
       message = `已导入 ${imported.length} 个账号`
       await cycle()
+      return snapshot()
+    }),
+    orca.panels.handle('accounts.updateMeta', async (input: AccountMetaInput) => {
+      if (!input || typeof input.id !== 'string') throw new Error('账号不存在')
+      try {
+        await enqueue(async () => {
+          await scanAccounts()
+          const state = states.get(input.id)
+          if (!state || (!state.saved && input.id !== currentId)) throw new Error('账号不存在')
+          const savedMeta = await vault.setMeta(input.id, input)
+          if (Object.keys(savedMeta).length > 0) metas[input.id] = savedMeta
+          else delete metas[input.id]
+          message = '账号信息已更新'
+        })
+      } catch (error) {
+        message = safeError(error)
+        await publish()
+      }
       return snapshot()
     }),
     orca.panels.handle('accounts.action', async input => {

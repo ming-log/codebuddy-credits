@@ -41,6 +41,27 @@ declare module 'node:child_process' {
   ): unknown
 }
 
+declare module 'node:https' {
+  export interface IncomingMessage {
+    statusCode?: number
+    setEncoding(encoding: 'utf8'): void
+    on(event: 'data', listener: (chunk: string) => void): IncomingMessage
+    on(event: 'end', listener: () => void): IncomingMessage
+    on(event: 'error', listener: (error: Error) => void): IncomingMessage
+  }
+  export interface ClientRequest {
+    on(event: 'error', listener: (error: Error) => void): ClientRequest
+    on(event: 'timeout', listener: () => void): ClientRequest
+    end(body?: string): void
+    destroy(error?: Error): void
+  }
+  export function request(
+    url: string,
+    options: { method: string; headers: Record<string, string>; timeout?: number },
+    callback: (response: IncomingMessage) => void
+  ): ClientRequest
+}
+
 declare module 'node:os' {
   export function homedir(): string
   const osModule: {

@@ -8,16 +8,57 @@
   </head>
   <body>
     <main>
-      <header>
-        <h1>CodeBuddy 账号管理</h1>
-        <button id="refresh" class="icon-button" type="button" aria-label="刷新账号">↻</button>
+      <header class="topbar">
+        <div class="title-block">
+          <span class="eyebrow">CodeBuddy CLI</span>
+          <h1>账号管理</h1>
+        </div>
+        <button id="refresh" class="icon-btn" type="button" aria-label="刷新账号" title="刷新账号">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 11a8 8 0 1 0-2.34 5.66" />
+            <path d="M20 4v7h-7" />
+          </svg>
+        </button>
       </header>
       <div class="toolbar">
-        <button id="save-current" type="button">＋ 保存当前账号</button>
-        <label class="button secondary">⇧ 导入凭证文件<input id="import-files" type="file" accept=".info,.json,application/json" multiple /></label>
-        <button id="export-all" class="secondary" type="button">⇩ 导出所有账号</button>
+        <button id="save-current" class="btn primary" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+          保存当前
+        </button>
+        <label class="btn">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 20h14" /></svg>
+          导入
+          <input id="import-files" type="file" accept=".info,.json,application/json" multiple />
+        </label>
+        <button id="export-all" class="btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12m0 0 4.5-4.5M12 16l-4.5-4.5M5 20h14" /></svg>
+          导出全部
+        </button>
       </div>
-      <p id="status" role="status" aria-live="polite"></p>
+      <div class="filters">
+        <label class="filter-field">
+          <span>排序</span>
+          <select id="sort-by">
+            <option value="expiry">到期最近</option>
+            <option value="current">当前账号</option>
+            <option value="balance">余额最高</option>
+            <option value="streak">连签最多</option>
+            <option value="group">按分组</option>
+          </select>
+        </label>
+        <label class="filter-field">
+          <span>分组</span>
+          <select id="filter-group">
+            <option value="all">全部分组</option>
+          </select>
+        </label>
+      </div>
+      <datalist id="group-options"></datalist>
+      <p id="status" class="status" role="status" aria-live="polite" hidden></p>
+      <div id="list-header" class="list-header" hidden>
+        <span><strong id="account-count">0</strong> 个账号</span>
+        <span>总积分 <strong id="account-total">0</strong></span>
+      </div>
       <section id="accounts" aria-label="账号列表"></section>
     </main>
     <script type="module" src="./panel.js"></script>

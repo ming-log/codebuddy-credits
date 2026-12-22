@@ -9,7 +9,8 @@
 ## 功能特性
 
 - **左下角余额**：默认显示 `CBC[账号名]: 2072.83`，支持低余额自动变黄 / 变红。点击余额直接打开右侧栏的 **CodeBuddy 账号管理**。
-- **多账号管理**：右侧栏的 **CodeBuddy 账号** 面板可保存当前账号、导入凭证、切换 CLI 账号，并分别查看余额、签到和有效期。
+- **多账号管理**：右侧栏的 **CodeBuddy 账号** 面板可保存当前账号、导入凭证、切换 CLI 账号，并设置账号别名、分组和备注，分别查看余额、签到状态、连续签到天数和有效期。
+- **积分套餐明细与到期排序**：展示付费、赠送和体验套餐的剩余额度与到期时间，支持按即将到期优先、余额、连续签到或分组排序，并高亮 7 天内到期的套餐。套餐明细默认每 30 分钟刷新一次，手动刷新立即更新。
 - **每日自动 / 手动签到**：
   - 按**北京时间（UTC+8）0 点**判定跨天，避免跨时区或 UTC 服务器漏签。
   - 开启自动签到后，插件启动或跨天时检查当前账号和所有已保存账号，分别领取「Buddy 加油站」每日积分。
@@ -36,7 +37,7 @@
 2. 登录下一个账号后重复保存。每次插件启动时会自动扫描 `~/.codebuddy-credits/profiles/*/Tencent-Cloud.coding-copilot.info` 并导入可识别的历史备份。
 3. 先退出所有 CodeBuddy CLI 会话，再点击目标账号的 **切换** 并确认。下次运行 `codebuddy` 时使用目标账号。
 
-在同一个账号管理面板点击 **导入凭证文件** 并选择 `.info`/JSON 备份。点击 **导出所有账号** 会把已保存账号打包成一个 JSON 文件，并打开系统保存对话框。凭证文件包含可续期的登录令牌，请只保存到可信位置，并通过安全渠道迁移。
+在同一个账号管理面板点击 **导入凭证文件** 并选择 `.info`/JSON 备份。点击 **导出所有账号** 会把已保存账号连同别名、分组和备注打包成一个 JSON 文件，并打开系统保存对话框。凭证文件包含可续期的登录令牌，请只保存到可信位置，并通过安全渠道迁移。
 
 状态栏入口通过 Orca CLI 打开右侧栏。若找不到 Orca CLI，可直接点击右侧栏的 **CodeBuddy 账号** 图标。
 
@@ -50,10 +51,10 @@
 
 ```bash
 # 首次运行会展示权限清单与授权指纹（approval_required）
-orca plugin install ming-log/codebuddy-credits@v0.3.0
+orca plugin install ming-log/codebuddy-credits@v0.4.0
 
 # 确认权限无误后，带上 Orca 输出的指纹完成安装：
-orca plugin install ming-log/codebuddy-credits@v0.3.0 --approve <fingerprint>
+orca plugin install ming-log/codebuddy-credits@v0.4.0 --approve <fingerprint>
 ```
 
 ### 2. 通过 Orca 社区插件市场安装
