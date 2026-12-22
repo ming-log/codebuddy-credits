@@ -1,0 +1,32 @@
+:root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; color: var(--orca-foreground, #1c2522); background: var(--orca-background, #fff); }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 22px; }
+main { max-width: 860px; margin: 0 auto; }
+header, .toolbar, .account-heading, .account-summary, .account-actions, .confirmation { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+header { margin-bottom: 18px; }
+h1 { margin: 0; font-size: 22px; }
+.toolbar { justify-content: flex-start; flex-wrap: wrap; }
+button, .button { min-height: 36px; padding: 7px 12px; border: 1px solid var(--orca-border, #d4ddd8); border-radius: 8px; background: var(--orca-primary, #347a62); color: var(--orca-primary-foreground, #fff); font: inherit; cursor: pointer; }
+button:hover, .button:hover { filter: brightness(1.07); }
+button:disabled { cursor: default; opacity: .55; }
+button.secondary, .button.secondary, .icon-button { color: var(--orca-foreground, #1c2522); background: var(--orca-card, #f6f8f7); }
+.icon-button { width: 36px; padding: 0; font-size: 20px; }
+.button { display: inline-flex; align-items: center; }
+.button input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#status { min-height: 24px; margin: 12px 0; color: var(--orca-muted-foreground, #62716b); }
+#accounts { display: grid; gap: 10px; }
+.account { padding: 16px; border: 1px solid var(--orca-border, #dce2df); border-radius: 12px; background: var(--orca-card, #fafcfb); }
+.account-heading { justify-content: flex-start; flex-wrap: wrap; }
+.account-name { font-weight: 650; }
+.account-id, .expiry, .hint { margin-top: 4px; color: var(--orca-muted-foreground, #687771); font-size: 12px; }
+.account-summary { margin-top: 10px; }
+.balance { font-size: 17px; font-weight: 650; }
+.badge { padding: 2px 8px; border: 1px solid var(--orca-border, #d4ddd8); border-radius: 99px; font-size: 12px; }
+.badge.checked { color: #24754b; }
+.badge.pending { color: #a16b00; }
+.account-actions { justify-content: flex-end; flex-wrap: wrap; margin-top: 12px; }
+.account-actions button { min-height: 32px; padding: 4px 10px; }
+.error { margin-top: 8px; color: #a33; }
+.confirmation { justify-content: flex-start; flex-wrap: wrap; margin-top: 12px; padding: 10px; border-radius: 8px; background: var(--orca-popover, #f2f5f3); }
+.confirmation p { flex-basis: 100%; margin: 0; }
+.empty { padding: 22px 12px; color: var(--orca-muted-foreground, #687771); text-align: center; }

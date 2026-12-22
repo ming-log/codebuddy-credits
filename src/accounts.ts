@@ -1,0 +1,109 @@
+import type { OrcaWorkerApi } from 'orca/worker'
+import { readFile, writeFile, rename, unlink, readdir } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import os from 'node:os'
+import path from 'node:path'
+import { parseAuthSession, type AuthInfo } from './auth.ts'
+
+export const ACCOUNT_IDS_KEY = 'accountIds'
+export const CURRENT_ACCOUNT_KEY = 'current'
+
+export function accountKey(auth: AuthInfo): string {
+  return auth.accountId ?? CURRENT_ACCOUNT_KEY
+}
+
+function secretKey(id: string): string {
+  return `account:${id}`
+}
+
+export class AccountVault {
+  private readonly orca: Pick<OrcaWorkerApi, 'storage' | 'secrets'>
+
+  constructor(orca: Pick<OrcaWorkerApi, 'storage' | 'secrets'>) {
+    this.orca = orca
+  }
+
+  async ids(): Promise<string[]> {
+    const stored = await this.orca.storage.get(ACCOUNT_IDS_KEY)
+    return Array.isArray(stored)
+      ? [...new Set(stored.filter((id): id is string => typeof id === 'string' && /^www\.codebuddy\.cn:[\w-]{1,128}$/.test(id)))]
+      : []
+  }
+
+  async get(id: string): Promise<AuthInfo> {
+    const raw = await this.orca.secrets.get(secretKey(id))
+    if (!raw) throw new Error('账号凭证不存在，请重新登录并保存')
+    const auth = parseAuthSession(JSON.parse(raw), '')
+    if (auth.accountId !== id || auth.domain !== 'www.codebuddy.cn') throw new Error('保存的账号身份不一致')
+    return auth
+  }
+
+  async save(auth: AuthInfo): Promise<AuthInfo> {
+    if (!auth.accountId || !auth.session || auth.domain !== 'www.codebuddy.cn') {
+      throw new Error('请选择已登录的 CodeBuddy 国内版 CLI 凭证')
+    }
+    const ids = await this.ids()
+    if (ids.includes(auth.accountId)) {
+      let previous: AuthInfo | undefined
+      try { previous = await this.get(auth.accountId) } catch { /* Allow explicit re-import to repair missing data. */ }
+      if (previous && (previous.lastRefreshTime ?? 0) > (auth.lastRefreshTime ?? 0)) return previous
+      if (previous && JSON.stringify(previous.session) === JSON.stringify(auth.session)) return previous
+    }
+    await this.orca.secrets.set(secretKey(auth.accountId), JSON.stringify(auth.session))
+    if (!ids.includes(auth.accountId)) await this.orca.storage.set(ACCOUNT_IDS_KEY, [...ids, auth.accountId])
+    return auth
+  }
+
+  async remove(id: string): Promise<void> {
+    await this.orca.storage.set(ACCOUNT_IDS_KEY, (await this.ids()).filter(candidate => candidate !== id))
+    await this.orca.secrets.delete(secretKey(id))
+  }
+}
+
+export async function previousBackupPaths(): Promise<string[]> {
+  const directory = path.join(os.homedir(), '.codebuddy-credits', 'profiles')
+  try {
+    const entries = await readdir(directory, { withFileTypes: true })
+    return entries.filter(entry => entry.isDirectory()).map(entry =>
+      path.join(directory, entry.name, 'Tencent-Cloud.coding-copilot.info'))
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT') return []
+    throw error
+  }
+}
+
+export async function assertNotLoggedOut(file: string): Promise<void> {
+  try {
+    await readFile(`${file}.logged-out`, 'utf8')
+    throw new Error('CLI 已退出登录，请重新登录后再切换')
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ENOENT') throw error
+  }
+}
+
+export function isCliSessionPath(file: string): boolean {
+  return /(?:^|[\\/])CodeBuddyExtension[\\/]Data[\\/]Public[\\/]auth[\\/]Tencent-Cloud\.coding-copilot\.info$/i.test(file)
+}
+
+export async function replaceCurrentSession(current: AuthInfo, next: AuthInfo): Promise<void> {
+  if (!current.session || !next.session || !isCliSessionPath(current.sourcePath) || next.domain !== current.domain) {
+    throw new Error('无法定位当前 CLI 凭证')
+  }
+  const destination = current.sourcePath
+  const expected = JSON.stringify(current.session)
+  const checkCurrent = async () => {
+    await assertNotLoggedOut(destination)
+    if (JSON.stringify(JSON.parse(await readFile(destination, 'utf8'))) !== expected) {
+      throw new Error('CLI 凭证已发生变化，请刷新后重试')
+    }
+  }
+  await checkCurrent()
+  const temporary = `${destination}.${randomUUID()}.tmp`
+  await writeFile(temporary, JSON.stringify(next.session, null, 2), { flag: 'wx', mode: 0o600 })
+  try {
+    await checkCurrent()
+    await rename(temporary, destination)
+  } finally {
+    await unlink(temporary).catch(() => undefined)
+  }
+}

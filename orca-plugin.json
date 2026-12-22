@@ -3,9 +3,9 @@
   "manifestVersion": 2,
   "execution": "trusted-worker",
   "id": "codebuddy-credits",
-  "name": "CodeBuddy 积分余额",
-  "version": "0.2.1",
-  "description": "在 Orca 左下角状态栏显示腾讯 CodeBuddy 积分余额，并支持 WorkBuddy 每日自动/手动签到（Windows 与 Ubuntu 通用）。",
+  "name": "CodeBuddy 积分余额（非官方）",
+  "version": "0.3.0",
+  "description": "面向 CodeBuddy CLI 的非官方 Orca 插件，提供多账号管理、积分余额、每日签到和凭证续期。",
   "author": {
     "name": "ming",
     "url": "https://github.com/ming-log"
@@ -15,7 +15,7 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "CodeBuddy 积分余额插件在 Orca 左下角状态栏显示积分余额、悬停查看签到状态以及插件设置界面"
+    "alt": "非官方 CodeBuddy 积分余额插件的自制仪表图标与 Orca 设置界面"
   },
   "screenshots": [
     {
@@ -40,28 +40,38 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "secrets:own"
     }
   ],
   "contributes": {
+    "panels": [
+      {
+        "id": "accounts",
+        "title": "CodeBuddy 账号",
+        "icon": "gauge",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
     "statusBarItems": [
       {
         "id": "balance",
-        "text": "CB: --",
+        "text": "CBC: --",
         "tone": "neutral",
         "alignment": "left",
-        "tooltip": "CodeBuddy 积分余额（点击立即刷新）",
-        "command": "refresh"
-      },
-      {
-        "id": "checkin",
-        "text": "CB签到",
-        "tone": "accent",
-        "alignment": "left",
-        "tooltip": "WorkBuddy 今日未签到（点击立即签到）",
-        "command": "checkin"
+        "icon": "expand",
+        "tooltip": "打开 CodeBuddy 账号管理",
+        "command": "open-accounts"
       }
     ],
     "commands": [
+      {
+        "id": "open-accounts",
+        "title": "打开 CodeBuddy 账号管理",
+        "when": "global"
+      },
       {
         "id": "refresh",
         "title": "刷新 CodeBuddy 积分余额",
@@ -102,16 +112,23 @@
       {
         "key": "labelPrefix",
         "title": "状态栏前缀",
-        "description": "显示在积分数值前的文案，默认 CB:，留空则仅显示数值。",
+        "description": "状态栏标签，默认显示 CBC[账号名]: 积分。留空则仅显示积分。",
         "type": "string",
-        "default": "CB:",
+        "default": "CBC:",
         "maxLength": 16,
-        "placeholder": "CB:"
+        "placeholder": "CBC:"
       },
       {
         "key": "autoCheckin",
         "title": "启用 WorkBuddy 每日自动签到",
-        "description": "每天（按北京时间 0 点重置）自动检测并领取 Buddy 加油站每日签到积分。",
+        "description": "按北京时间每天为当前账号及所有已保存账号检测并领取签到积分。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoRenew",
+        "title": "自动续期已保存账号",
+        "description": "每 24 小时或临近到期时自动刷新 CodeBuddy 国内版 CLI 登录凭证。",
         "type": "boolean",
         "default": true
       },

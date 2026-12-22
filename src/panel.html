@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CodeBuddy 账号管理</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>CodeBuddy 账号管理</h1>
+        <button id="refresh" class="icon-button" type="button" aria-label="刷新账号">↻</button>
+      </header>
+      <div class="toolbar">
+        <button id="save-current" type="button">＋ 保存当前账号</button>
+        <label class="button secondary">⇧ 导入凭证文件<input id="import-files" type="file" accept=".info,.json,application/json" multiple /></label>
+        <button id="export-all" class="secondary" type="button">⇩ 导出所有账号</button>
+      </div>
+      <p id="status" role="status" aria-live="polite"></p>
+      <section id="accounts" aria-label="账号列表"></section>
+    </main>
+    <script type="module" src="./panel.js"></script>
+  </body>
+</html>

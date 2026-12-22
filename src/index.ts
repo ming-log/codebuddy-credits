@@ -1,67 +1,56 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
-  fetchCheckinStatus,
-  fetchCreditBalance,
-  submitDailyCheckin,
-  type ApiRequestOptions,
-  type CheckinStatusResult,
-  type DailyCheckinResult,
-  type FetchBalanceResult
+  AuthRejectedError, canRenewAuth, fetchCheckinStatus, fetchCreditBalance, renewAuth, shouldRenewAuth,
+  submitDailyCheckin, type ApiRequestOptions, type CheckinStatusResult,
+  type DailyCheckinResult, type FetchBalanceResult
 } from './api.ts'
-import { readCodeBuddyAuth, type AuthInfo, type ReadAuthOptions } from './auth.ts'
+import { parseAuthSession, readCodeBuddyAuth, type AuthInfo, type ReadAuthOptions } from './auth.ts'
+import { AccountVault, accountKey, assertNotLoggedOut, CURRENT_ACCOUNT_KEY, isCliSessionPath, previousBackupPaths, replaceCurrentSession } from './accounts.ts'
+import { openAccountsPanel } from './open-panel.ts'
+import type { AccountAction, AccountSnapshot } from './protocol.ts'
 import {
-  buildCheckinTooltip,
-  buildTooltip,
-  CHECKIN_COMMAND_ID,
-  CHECKIN_STATUS_BAR_ITEM_ID,
-  DEFAULT_CONFIG,
-  formatCredit,
-  formatStatusText,
-  getBeijingDateString,
-  parseBalanceCache,
-  parseCheckinCache,
-  parseConfig,
-  REFRESH_COMMAND_ID,
-  resolveTone,
-  shouldShowCheckinButton,
-  STATUS_BAR_ITEM_ID,
-  STORAGE_CACHE_KEY,
-  STORAGE_CHECKIN_KEY,
-  type BalanceCache,
-  type CheckinCache,
-  type PluginConfig
+  buildTooltip, CHECKIN_COMMAND_ID,
+  DEFAULT_CONFIG, formatCredit, formatStatusText, getBeijingDateString, parseBalanceCache,
+  parseCheckinCache, parseConfig, REFRESH_COMMAND_ID, resolveTone,
+  STATUS_BAR_ITEM_ID, STORAGE_CACHE_KEY, STORAGE_CHECKIN_KEY,
+  type BalanceCache, type CheckinCache, type PluginConfig
 } from './config.ts'
 
-const CHECKIN_ERROR_COOLDOWN_MS = 10 * 60 * 1000
+const ERROR_COOLDOWN_MS = 10 * 60 * 1000
+const ACCOUNT_STATE_KEY = 'accountStates'
 
 export interface RuntimeDeps {
   readAuth: (options?: ReadAuthOptions) => Promise<AuthInfo>
-  fetchBalance: (
-    auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
-    options?: ApiRequestOptions
-  ) => Promise<FetchBalanceResult>
-  fetchCheckinStatus: (
-    auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
-    options?: ApiRequestOptions
-  ) => Promise<CheckinStatusResult>
-  submitDailyCheckin: (
-    auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
-    options?: ApiRequestOptions
-  ) => Promise<DailyCheckinResult>
+  fetchBalance: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<FetchBalanceResult>
+  fetchCheckinStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<CheckinStatusResult>
+  submitDailyCheckin: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<DailyCheckinResult>
+  renewAuth: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<AuthInfo>
+  replaceCurrentSession: (current: AuthInfo, next: AuthInfo) => Promise<void>
+  previousBackupPaths: () => Promise<string[]>
+  openPanel: (signal: AbortSignal) => Promise<void>
   now: () => number
   schedulePoll: boolean
 }
 
 const DEFAULT_RUNTIME_DEPS: RuntimeDeps = {
-  readAuth: readCodeBuddyAuth,
+  readAuth: async options => {
+    const auth = await readCodeBuddyAuth(options)
+    await assertNotLoggedOut(auth.sourcePath)
+    return auth
+  },
   fetchBalance: fetchCreditBalance,
   fetchCheckinStatus,
   submitDailyCheckin,
+  renewAuth,
+  replaceCurrentSession,
+  previousBackupPaths,
+  openPanel: openAccountsPanel,
   now: () => Date.now(),
   schedulePoll: true
 }
 
-let runtimeDeps: RuntimeDeps = { ...DEFAULT_RUNTIME_DEPS }
+let runtimeDeps = { ...DEFAULT_RUNTIME_DEPS }
+let activeSession: { dispose: () => Promise<void> } | null = null
 
 export function setRuntimeDepsForTest(overrides: Partial<RuntimeDeps>): void {
   runtimeDeps = { ...DEFAULT_RUNTIME_DEPS, ...overrides }
@@ -71,614 +60,533 @@ export function resetRuntimeDepsForTest(): void {
   runtimeDeps = { ...DEFAULT_RUNTIME_DEPS }
 }
 
-interface ActiveSession {
-  dispose: () => void
+interface AccountState {
+  auth: AuthInfo | null
+  saved: boolean
+  balance: BalanceCache | null
+  checkin: CheckinCache | null
+  balanceError: string | null
+  checkinError: string | null
+  renewError: string | null
+  nextCheckinAttempt: number
+  nextRenewAttempt: number
+  pendingRenewal?: AuthInfo
 }
 
-let activeSession: ActiveSession | null = null
+function emptyState(): AccountState {
+  return {
+    auth: null, saved: false, balance: null, checkin: null,
+    balanceError: null, checkinError: null, renewError: null,
+    nextCheckinAttempt: 0, nextRenewAttempt: 0
+  }
+}
+
+function safeError(error: unknown, auth?: AuthInfo | null): string {
+  let message = error instanceof Error ? error.message : String(error)
+  for (const secret of [auth?.accessToken, auth?.refreshToken]) {
+    if (secret) message = message.split(secret).join('[redacted]')
+  }
+  return message.slice(0, 500)
+}
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  if (activeSession) {
-    activeSession.dispose()
-    activeSession = null
-  }
-
+  await deactivate()
+  const deps = runtimeDeps
+  const vault = new AccountVault(orca)
+  const lifecycle = new AbortController()
+  const requestOptions = { signal: lifecycle.signal, now: deps.now }
+  const states = new Map<string, AccountState>()
+  const disposables: Disposable[] = []
   let disposed = false
   let config: PluginConfig = { ...DEFAULT_CONFIG }
-  let cache: BalanceCache | null = null
-  let checkinCache: CheckinCache | null = null
-  let lastError: string | null = null
-  let lastCheckinError: string | null = null
-  let lastCheckinAttemptFailedAt = 0
-  let refreshing = false
-  let checkingIn = false
-  let pollTimer: ReturnType<typeof setTimeout> | null = null
-  let activeRefreshAbort: AbortController | null = null
-  let activeCheckinAbort: AbortController | null = null
-  let inFlightRefresh: Promise<{ ok: boolean; message: string }> | null = null
-  let inFlightCheckin: Promise<{ ok: boolean; message: string }> | null = null
-  let inFlightCheckinManual = false
-  const disposables: Disposable[] = []
+  let live: AuthInfo | null = null
+  let currentId = CURRENT_ACCOUNT_KEY
+  let liveError: string | null = null
+  let message: string | null = null
+  let busy = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let queue: Promise<unknown> = Promise.resolve()
+  let polling: Promise<string> | null = null
+  let backupsScanned = false
 
-  const clearPollTimer = () => {
-    if (pollTimer !== null) {
-      clearTimeout(pollTimer)
-      pollTimer = null
+  const stateFor = (id: string) => {
+    let state = states.get(id)
+    if (!state) {
+      state = emptyState()
+      states.set(id, state)
+    }
+    return state
+  }
+
+  const snapshot = (): AccountSnapshot => {
+    const today = getBeijingDateString(deps.now())
+    return {
+      busy,
+      message,
+      accounts: [...states.entries()].filter(([id, state]) => state.saved || (id === currentId && live !== null))
+        .map(([id, state]) => ({
+          id,
+          name: state.auth?.accountName ?? state.balance?.accountName ?? (id === CURRENT_ACCOUNT_KEY ? '当前账号' : id.split(':')[1].slice(0, 8)),
+          current: live !== null && id === currentId,
+          saved: state.saved,
+          balance: state.balance?.formatted ?? null,
+          checkin: state.checkin?.date !== today ? 'unknown' : state.checkin.checkedIn ? 'checked' : state.checkin.active ? 'pending' : 'inactive',
+          expiresAt: state.auth?.expiresAt ?? null,
+          refreshExpiresAt: state.auth?.refreshExpiresAt ?? null,
+          lastRefreshTime: state.auth?.lastRefreshTime ?? null,
+          canRenew: state.saved && state.auth !== null && canRenewAuth(state.auth),
+          error: state.renewError ?? state.checkinError ?? state.balanceError
+        }))
     }
   }
 
-  const persistCheckinCache = async (next: CheckinCache) => {
-    checkinCache = next
-    try {
-      await orca.storage.set(STORAGE_CHECKIN_KEY, {
-        date: next.date,
-        checkedIn: next.checkedIn,
-        active: next.active,
-        ...(next.credit !== undefined ? { credit: next.credit } : {}),
-        ...(next.streakDays !== undefined ? { streakDays: next.streakDays } : {}),
-        updatedAt: next.updatedAt
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`storage.set(${STORAGE_CHECKIN_KEY}) failed: ${msg}`)
-    }
-  }
-
-  const updateBalanceStatusBar = async () => {
-    if (disposed) {
-      return
-    }
-    const todayDate = getBeijingDateString(runtimeDeps.now())
-    const text = refreshing
-      ? formatStatusText(config.labelPrefix, cache ? `${cache.formatted}...` : '刷新中...')
-      : formatStatusText(config.labelPrefix, cache ? cache.formatted : '--')
-
-    const tone = cache ? resolveTone(cache.credits, config) : 'neutral'
+  const publish = async () => {
+    if (disposed) return
+    const current = stateFor(currentId)
+    const today = getBeijingDateString(deps.now())
+    const view = snapshot()
+    const balanceText = current.balance?.formatted ?? '--'
+    const accountName = current.auth?.accountName ?? current.balance?.accountName
     const tooltip = buildTooltip({
-      cache,
-      checkin: checkinCache,
-      todayDate,
-      lastError,
-      lastCheckinError,
-      refreshing,
-      config
+      cache: current.balance, checkin: current.checkin, todayDate: today,
+      lastError: liveError ?? current.balanceError ?? current.renewError,
+      lastCheckinError: current.checkinError, refreshing: busy, config
     })
-
     try {
       await orca.host.call('statusBar.update', {
         id: STATUS_BAR_ITEM_ID,
-        text,
-        tone,
-        tooltip,
+        text: formatStatusText(config.labelPrefix, busy ? `${balanceText}...` : balanceText, accountName),
+        tone: current.balance ? resolveTone(current.balance.credits, config) : 'neutral',
+        tooltip: tooltip.slice(0, 256),
         visible: true
       })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`statusBar.update(balance) failed: ${msg}`)
+    } catch (error) {
+      orca.log(`更新插件界面失败: ${safeError(error)}`)
     }
+    orca.panels.post('accounts.changed', view)
   }
 
-  const updateCheckinStatusBar = async () => {
-    if (disposed) {
-      return
-    }
-    const todayDate = getBeijingDateString(runtimeDeps.now())
-    const visible = shouldShowCheckinButton(checkinCache, todayDate)
-    const text = checkingIn ? 'CB签到...' : 'CB签到'
-    const tooltip = buildCheckinTooltip({
-      checkin: checkinCache,
-      lastCheckinError,
-      checkingIn
-    })
-
+  const persist = async () => {
+    const entries = [...states.entries()].filter(([id, state]) => id === currentId || state.saved)
     try {
-      await orca.host.call('statusBar.update', {
-        id: CHECKIN_STATUS_BAR_ITEM_ID,
-        text,
-        tone: 'accent',
-        tooltip,
-        visible
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`statusBar.update(checkin) failed: ${msg}`)
+      await orca.storage.set(ACCOUNT_STATE_KEY, Object.fromEntries(entries.map(([id, state]) =>
+        [id, { balance: state.balance ? { ...state.balance } : null, checkin: state.checkin ? { ...state.checkin } : null }]
+      )))
+      const current = stateFor(currentId)
+      await orca.storage.set(STORAGE_CACHE_KEY, current.balance ? { ...current.balance } : null)
+      await orca.storage.set(STORAGE_CHECKIN_KEY, current.checkin ? { ...current.checkin } : null)
+    } catch (error) {
+      orca.log(`保存状态失败: ${safeError(error)}`)
     }
   }
 
-  const updateAllStatusBar = async () => {
-    await updateBalanceStatusBar()
-    await updateCheckinStatusBar()
-  }
-
-  const scheduleNextPoll = () => {
-    clearPollTimer()
-    if (disposed || !runtimeDeps.schedulePoll) {
-      return
-    }
-    const delayMs = config.refreshIntervalSeconds * 1000
-    pollTimer = setTimeout(() => {
-      pollTimer = null
-      void runPollCycle()
-    }, delayMs)
-    if (typeof pollTimer === 'object' && pollTimer !== null && 'unref' in pollTimer) {
-      ;(pollTimer as { unref?: () => void }).unref?.()
-    }
-  }
-
-  const runRefresh = async (options: {
-    manual: boolean
-    force?: boolean
-    signal?: AbortSignal
-  }): Promise<{ ok: boolean; message: string }> => {
-    if (inFlightRefresh) {
-      if (!options.force) {
-        return inFlightRefresh
-      }
-      await inFlightRefresh
-    }
-
-    const task = (async () => {
-      if (disposed) {
-        return { ok: false, message: '插件已停用' }
-      }
-
-      refreshing = true
-      if (options.manual) {
-        await updateBalanceStatusBar()
-      }
-
-      const controller = new AbortController()
-      activeRefreshAbort = controller
-
-      const onCallerAbort = () => controller.abort()
-      if (options.signal) {
-        if (options.signal.aborted) {
-          controller.abort()
-        } else {
-          options.signal.addEventListener('abort', onCallerAbort, { once: true })
-        }
-      }
-
-      try {
-        const auth = await runtimeDeps.readAuth({ customPath: config.authFilePath })
-        const result = await runtimeDeps.fetchBalance(auth, {
-          signal: controller.signal,
-          now: runtimeDeps.now
-        })
-
-        if (disposed) {
-          return { ok: false, message: '插件已停用' }
-        }
-
-        const nextCache: BalanceCache = auth.accountName
-          ? {
-              credits: result.credits,
-              formatted: result.formatted,
-              updatedAt: runtimeDeps.now(),
-              accountName: auth.accountName
-            }
-          : {
-              credits: result.credits,
-              formatted: result.formatted,
-              updatedAt: runtimeDeps.now()
-            }
-
-        cache = nextCache
-        lastError = null
-        refreshing = false
-
+  const scanAccounts = async () => {
+    if (!backupsScanned) {
+      const paths = await deps.previousBackupPaths()
+      let imported = 0
+      for (const file of paths) {
         try {
-          await orca.storage.set(STORAGE_CACHE_KEY, {
-            credits: nextCache.credits,
-            formatted: nextCache.formatted,
-            updatedAt: nextCache.updatedAt,
-            ...(nextCache.accountName ? { accountName: nextCache.accountName } : {})
-          })
-        } catch (storageErr) {
-          const msg = storageErr instanceof Error ? storageErr.message : String(storageErr)
-          orca.log(`storage.set(${STORAGE_CACHE_KEY}) failed: ${msg}`)
-        }
-
-        await updateBalanceStatusBar()
-        return { ok: true, message: `CodeBuddy 积分余额: ${nextCache.formatted}` }
-      } catch (err) {
-        const errorMessage = err instanceof Error ? err.message : String(err)
-        if (!disposed) {
-          lastError = errorMessage
-          refreshing = false
-          orca.log(`refresh failed: ${errorMessage}`)
-          await updateBalanceStatusBar()
-        }
-        return { ok: false, message: `刷新失败: ${errorMessage}` }
-      } finally {
-        if (options.signal) {
-          options.signal.removeEventListener('abort', onCallerAbort)
-        }
-        if (activeRefreshAbort === controller) {
-          activeRefreshAbort = null
-        }
-        inFlightRefresh = null
-        scheduleNextPoll()
-      }
-    })()
-
-    inFlightRefresh = task
-    return task
-  }
-
-  const notifyAutoCheckinSuccess = async (credit: number, streakDays: number) => {
-    if (disposed || !config.notifyOnCheckin) {
-      return
-    }
-    const details: string[] = []
-    if (credit > 0) {
-      details.push(`获得 +${formatCredit(credit)} 积分`)
-    }
-    if (streakDays > 0) {
-      details.push(`已连续签到 ${streakDays} 天`)
-    }
-    if (cache) {
-      details.push(`当前余额 ${cache.formatted}`)
-    }
-    const body = details.length > 0 ? details.join('，') : '已完成今日签到。'
-    try {
-      await orca.host.call('notifications.show', {
-        title: 'WorkBuddy 自动签到成功',
-        body
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`notifications.show failed: ${msg}`)
-    }
-  }
-
-  const runCheckin = async (options: {
-    manual: boolean
-    signal?: AbortSignal
-  }): Promise<{ ok: boolean; message: string }> => {
-    if (inFlightCheckin) {
-      if (options.manual && !inFlightCheckinManual) {
-        await inFlightCheckin
-      } else {
-        return inFlightCheckin
-      }
-    }
-
-    inFlightCheckinManual = options.manual
-    const task = (async () => {
-      if (disposed) {
-        return { ok: false, message: '插件已停用' }
-      }
-
-      checkingIn = true
-      if (options.manual) {
-        await updateCheckinStatusBar()
-      }
-
-      const controller = new AbortController()
-      activeCheckinAbort = controller
-
-      const onCallerAbort = () => controller.abort()
-      if (options.signal) {
-        if (options.signal.aborted) {
-          controller.abort()
-        } else {
-          options.signal.addEventListener('abort', onCallerAbort, { once: true })
+          const auth = await deps.readAuth({ customPath: file })
+          await vault.save(auth)
+          imported++
+        } catch (error) {
+          orca.log(`导入历史账号备份失败 (${file.split(/[\\/]/).pop()}): ${safeError(error)}`)
         }
       }
-
+      backupsScanned = true
+      if (imported > 0) message = `已自动读取 ${imported} 个历史账号凭证`
+    }
+    const ids = await vault.ids()
+    for (const id of ids) {
+      const state = stateFor(id)
+      state.saved = true
       try {
-        const auth = await runtimeDeps.readAuth({ customPath: config.authFilePath })
-        const nowMs = runtimeDeps.now()
-        const todayDate = getBeijingDateString(nowMs)
-
-        if (options.manual) {
-          const result = await runtimeDeps.submitDailyCheckin(auth, {
-            signal: controller.signal,
-            now: runtimeDeps.now
-          })
-          if (disposed) {
-            return { ok: false, message: '插件已停用' }
-          }
-
-          let credit = result.credit
-          let streakDays = result.streakDays
-
-          if (result.status === 'already_checked_in') {
-            try {
-              const status = await runtimeDeps.fetchCheckinStatus(auth, {
-                signal: controller.signal,
-                now: runtimeDeps.now
-              })
-              credit = status.todayCredit || status.dailyCredit
-              streakDays = status.streakDays
-            } catch {
-              // Best-effort status lookup; keep existing cached details if unavailable
-              credit = checkinCache?.date === todayDate ? (checkinCache.credit ?? 0) : 0
-              streakDays = checkinCache?.date === todayDate ? (checkinCache.streakDays ?? 0) : 0
-            }
-          } else {
-            if (!credit && checkinCache?.date === todayDate && checkinCache.credit) {
-              credit = checkinCache.credit
-            }
-          }
-
-          lastCheckinError = null
-          lastCheckinAttemptFailedAt = 0
-          checkingIn = false
-
-          await persistCheckinCache({
-            date: todayDate,
-            checkedIn: true,
-            active: true,
-            ...(credit > 0 ? { credit } : {}),
-            ...(streakDays > 0 ? { streakDays } : {}),
-            updatedAt: runtimeDeps.now()
-          })
-          await updateAllStatusBar()
-
-          if (result.status === 'checked_in') {
-            await runRefresh({ manual: false, force: true })
-            const balanceSuffix = cache ? `，当前余额 ${cache.formatted}` : ''
-            return { ok: true, message: `${result.message}${balanceSuffix}` }
-          }
-
-          const streakSuffix = streakDays > 0 ? `（连续 ${streakDays} 天）` : ''
-          return { ok: true, message: `${result.message}${streakSuffix}` }
-        }
-
-        // Background status check & optional auto check-in
-        const status = await runtimeDeps.fetchCheckinStatus(auth, {
-          signal: controller.signal,
-          now: runtimeDeps.now
-        })
-        if (disposed) {
-          return { ok: false, message: '插件已停用' }
-        }
-
-        if (!status.active) {
-          lastCheckinError = null
-          lastCheckinAttemptFailedAt = 0
-          checkingIn = false
-          await persistCheckinCache({
-            date: todayDate,
-            checkedIn: false,
-            active: false,
-            updatedAt: runtimeDeps.now()
-          })
-          await updateAllStatusBar()
-          return { ok: true, message: '当前无签到活动' }
-        }
-
-        if (status.todayCheckedIn) {
-          const credit = status.todayCredit || status.dailyCredit
-          lastCheckinError = null
-          lastCheckinAttemptFailedAt = 0
-          checkingIn = false
-          await persistCheckinCache({
-            date: todayDate,
-            checkedIn: true,
-            active: true,
-            ...(credit > 0 ? { credit } : {}),
-            ...(status.streakDays > 0 ? { streakDays: status.streakDays } : {}),
-            updatedAt: runtimeDeps.now()
-          })
-          await updateAllStatusBar()
-          return { ok: true, message: '今日已签到' }
-        }
-
-        if (!config.autoCheckin) {
-          lastCheckinError = null
-          lastCheckinAttemptFailedAt = 0
-          checkingIn = false
-          await persistCheckinCache({
-            date: todayDate,
-            checkedIn: false,
-            active: true,
-            ...(status.dailyCredit > 0 ? { credit: status.dailyCredit } : {}),
-            ...(status.streakDays > 0 ? { streakDays: status.streakDays } : {}),
-            updatedAt: runtimeDeps.now()
-          })
-          await updateAllStatusBar()
-          return { ok: true, message: '今日未签到（已显示签到按钮）' }
-        }
-
-        // Active, not yet checked in, and autoCheckin enabled -> submit automatically
-        const submitResult = await runtimeDeps.submitDailyCheckin(auth, {
-          signal: controller.signal,
-          now: runtimeDeps.now
-        })
-        if (disposed) {
-          return { ok: false, message: '插件已停用' }
-        }
-
-        const awardedCredit =
-          submitResult.status === 'checked_in'
-            ? submitResult.credit || status.dailyCredit
-            : status.todayCredit || status.dailyCredit
-        const streakDays =
-          submitResult.status === 'checked_in'
-            ? submitResult.streakDays || status.streakDays + 1
-            : status.streakDays
-
-        lastCheckinError = null
-        lastCheckinAttemptFailedAt = 0
-        checkingIn = false
-
-        await persistCheckinCache({
-          date: todayDate,
-          checkedIn: true,
-          active: true,
-          ...(awardedCredit > 0 ? { credit: awardedCredit } : {}),
-          ...(streakDays > 0 ? { streakDays } : {}),
-          updatedAt: runtimeDeps.now()
-        })
-        await updateAllStatusBar()
-
-        if (submitResult.status === 'checked_in') {
-          await runRefresh({ manual: false, force: true })
-          await notifyAutoCheckinSuccess(awardedCredit, streakDays)
-        }
-
-        return { ok: true, message: submitResult.message }
-      } catch (err) {
-        const errorMessage = err instanceof Error ? err.message : String(err)
-        if (!disposed) {
-          lastCheckinError = errorMessage
-          if (!options.manual) {
-            lastCheckinAttemptFailedAt = runtimeDeps.now()
-          }
-          checkingIn = false
-          orca.log(`checkin failed: ${errorMessage}`)
-          await updateAllStatusBar()
-        }
-        return { ok: false, message: `签到失败: ${errorMessage}` }
-      } finally {
-        if (options.signal) {
-          options.signal.removeEventListener('abort', onCallerAbort)
-        }
-        if (activeCheckinAbort === controller) {
-          activeCheckinAbort = null
-        }
-        inFlightCheckin = null
-        inFlightCheckinManual = false
-      }
-    })()
-
-    inFlightCheckin = task
-    return task
-  }
-
-  const maybeSyncCheckin = () => {
-    if (disposed) {
-      return
-    }
-    const nowMs = runtimeDeps.now()
-    const todayDate = getBeijingDateString(nowMs)
-
-    if (checkinCache && checkinCache.date === todayDate) {
-      if (checkinCache.checkedIn || !checkinCache.active) {
-        return
-      }
-      if (!config.autoCheckin) {
-        return
-      }
-    }
-
-    if (
-      lastCheckinAttemptFailedAt > 0 &&
-      nowMs - lastCheckinAttemptFailedAt < CHECKIN_ERROR_COOLDOWN_MS
-    ) {
-      return
-    }
-
-    void runCheckin({ manual: false })
-  }
-
-  const runPollCycle = async () => {
-    await runRefresh({ manual: false })
-    maybeSyncCheckin()
-  }
-
-  const loadSettings = async () => {
-    try {
-      const raw = await orca.settings.get()
-      config = parseConfig(raw)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`settings.get failed: ${msg}`)
-      config = { ...DEFAULT_CONFIG }
-    }
-  }
-
-  const loadCaches = async () => {
-    try {
-      const rawBalance = await orca.storage.get(STORAGE_CACHE_KEY)
-      cache = parseBalanceCache(rawBalance)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`storage.get(${STORAGE_CACHE_KEY}) failed: ${msg}`)
-      cache = null
-    }
-
-    try {
-      const rawCheckin = await orca.storage.get(STORAGE_CHECKIN_KEY)
-      checkinCache = parseCheckinCache(rawCheckin)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`storage.get(${STORAGE_CHECKIN_KEY}) failed: ${msg}`)
-      checkinCache = null
-    }
-  }
-
-  await loadSettings()
-  await loadCaches()
-
-  disposables.push(
-    orca.settings.onDidChange((change) => {
-      void (async () => {
-        const previousAuthPath = config.authFilePath
-        const previousAutoCheckin = config.autoCheckin
-        await loadSettings()
-        if (disposed) {
-          return
-        }
-        await updateAllStatusBar()
-        if (change.key === 'authFilePath' && config.authFilePath !== previousAuthPath) {
-          lastCheckinAttemptFailedAt = 0
-          void runPollCycle()
-        } else if (change.key === 'autoCheckin' && config.autoCheckin && !previousAutoCheckin) {
-          lastCheckinAttemptFailedAt = 0
-          maybeSyncCheckin()
+        const previous = state.auth
+        if (state.pendingRenewal) {
+          state.auth = await vault.save(state.pendingRenewal)
+          state.pendingRenewal = undefined
         } else {
-          scheduleNextPoll()
+          state.auth = await vault.get(id)
         }
+        if (previous?.accessToken !== state.auth.accessToken) {
+          state.nextRenewAttempt = 0
+          state.renewError = null
+        }
+      } catch (error) {
+        state.auth = state.pendingRenewal ?? null
+        state.renewError = safeError(error)
+      }
+    }
+    try {
+      live = await deps.readAuth({ customPath: config.authFilePath })
+      currentId = accountKey(live)
+      liveError = null
+      const state = stateFor(currentId)
+      const previous = state.auth
+      state.auth = live
+      if (ids.includes(currentId)) {
+        state.saved = true
+        try {
+          const newest = await vault.save(state.pendingRenewal ?? live)
+          state.auth = newest
+          state.pendingRenewal = undefined
+          if (isCliSessionPath(live.sourcePath) && (newest.lastRefreshTime ?? 0) > (live.lastRefreshTime ?? 0)) {
+            await deps.replaceCurrentSession(live, newest)
+            live = { ...newest, sourcePath: live.sourcePath }
+            state.renewError = null
+          }
+          if (previous?.accessToken !== newest.accessToken) {
+            state.renewError = null
+            state.nextRenewAttempt = 0
+          }
+        } catch (error) {
+          state.renewError = safeError(error, live)
+        }
+      }
+    } catch (error) {
+      live = null
+      currentId = CURRENT_ACCOUNT_KEY
+      liveError = safeError(error)
+      stateFor(currentId).auth = null
+    }
+    for (const [id, state] of states) {
+      state.saved = ids.includes(id)
+      if (!state.saved && id !== currentId) states.delete(id)
+    }
+  }
+
+  const refreshCredentials = async (id: string, state: AccountState, force: boolean) => {
+    const auth = state.auth
+    if (!state.saved || !auth || state.pendingRenewal) return
+    if (!force && (!config.autoRenew || !shouldRenewAuth(auth, deps.now()) || state.nextRenewAttempt > deps.now())) return
+    try {
+      const renewed = await deps.renewAuth(auth, { now: deps.now })
+      if (renewed.accountId !== id) throw new Error('续期后的账号身份不一致')
+      state.pendingRenewal = renewed
+      state.auth = renewed
+      state.auth = await vault.save(renewed)
+      state.pendingRenewal = undefined
+      state.renewError = null
+      state.nextRenewAttempt = 0
+      if (live && currentId === id && isCliSessionPath(live.sourcePath)) {
+        await deps.replaceCurrentSession(live, state.auth)
+        live = { ...state.auth, sourcePath: live.sourcePath }
+      }
+    } catch (error) {
+      state.renewError = safeError(error, auth)
+      state.nextRenewAttempt = deps.now() + ERROR_COOLDOWN_MS
+    }
+  }
+
+  const refreshBalance = async (state: AccountState): Promise<boolean> => {
+    if (!state.auth) return false
+    try {
+      const balance = await deps.fetchBalance(state.auth, requestOptions)
+      state.balance = {
+        ...balance, updatedAt: deps.now(),
+        ...(state.auth.accountName ? { accountName: state.auth.accountName } : {})
+      }
+      state.balanceError = null
+      return false
+    } catch (error) {
+      state.balanceError = safeError(error, state.auth)
+      return error instanceof AuthRejectedError
+    }
+  }
+
+  const checkinAccount = async (state: AccountState, manual: boolean): Promise<string> => {
+    const auth = state.auth
+    if (!auth) return '账号凭证不可用'
+    const today = getBeijingDateString(deps.now())
+    if (!manual && (state.nextCheckinAttempt > deps.now() ||
+      (state.checkin?.date === today && (state.checkin.checkedIn || !state.checkin.active || !config.autoCheckin)))) {
+      return '今日签到状态已更新'
+    }
+    try {
+      const status = await deps.fetchCheckinStatus(auth, requestOptions)
+      let credit = status.todayCredit || status.dailyCredit
+      let streakDays = status.streakDays
+      let checkedIn = status.todayCheckedIn
+      let resultMessage = checkedIn ? '今日已签到' : status.active ? '今日未签到' : '当前无签到活动'
+      let awarded = false
+      if (!disposed && status.active && !checkedIn && (manual || config.autoCheckin)) {
+        const result = await deps.submitDailyCheckin(auth, requestOptions)
+        checkedIn = true
+        awarded = result.status === 'checked_in'
+        credit = result.credit || credit
+        streakDays = result.streakDays || (awarded ? streakDays + 1 : streakDays)
+        resultMessage = result.message
+      }
+      state.checkin = {
+        date: today, active: status.active, checkedIn, updatedAt: deps.now(),
+        ...(credit > 0 ? { credit } : {}),
+        ...(streakDays > 0 ? { streakDays } : {})
+      }
+      state.checkinError = null
+      state.nextCheckinAttempt = 0
+      if (awarded) {
+        await persist()
+        await refreshBalance(state)
+        if (!manual && config.notifyOnCheckin && !disposed) {
+          try {
+            await orca.host.call('notifications.show', {
+              title: 'WorkBuddy 自动签到成功',
+              body: `${auth.accountName ?? 'CodeBuddy'} · 获得 +${formatCredit(credit)} 积分，已连续签到 ${streakDays} 天${state.balance ? `，当前余额 ${state.balance.formatted}` : ''}`
+            })
+          } catch (error) { orca.log(`签到通知失败: ${safeError(error)}`) }
+        }
+        if (manual && state.balance) resultMessage += `，当前余额 ${state.balance.formatted}`
+      }
+      return resultMessage
+    } catch (error) {
+      state.checkinError = safeError(error, auth)
+      state.nextCheckinAttempt = deps.now() + ERROR_COOLDOWN_MS
+      return `签到失败: ${state.checkinError}`
+    }
+  }
+
+  const cycle = async () => {
+    await scanAccounts()
+    for (const [id, state] of states) {
+      if (disposed) break
+      if (!state.auth) continue
+      await refreshCredentials(id, state, false)
+      if (disposed) break
+      const rejected = await refreshBalance(state)
+      if (rejected && !disposed && config.autoRenew && state.saved && state.auth && canRenewAuth(state.auth) && state.nextRenewAttempt <= deps.now()) {
+        await refreshCredentials(id, state, true)
+        await refreshBalance(state)
+      }
+      await checkinAccount(state, false)
+    }
+    const current = stateFor(currentId)
+    return liveError || current.balanceError
+      ? `刷新失败: ${liveError ?? current.balanceError}`
+      : `CodeBuddy 积分余额: ${current.balance?.formatted ?? '--'}`
+  }
+
+  const schedule = () => {
+    if (timer !== null) clearTimeout(timer)
+    if (disposed || !deps.schedulePoll) return
+    timer = setTimeout(() => { timer = null; void runPoll() }, config.refreshIntervalSeconds * 1000)
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+      ;(timer as { unref?: () => void }).unref?.()
+    }
+  }
+
+  const enqueue = <T,>(task: () => Promise<T>): Promise<T> => {
+    const run = queue.then(async () => {
+      if (disposed) throw new Error('插件已停用')
+      busy = true
+      await publish()
+      try {
+        return await task()
+      } finally {
+        busy = false
+        if (!disposed) {
+          await persist()
+          await publish()
+          schedule()
+        }
+      }
+    })
+    queue = run.catch(() => undefined)
+    return run
+  }
+
+  const runPoll = (): Promise<string> => {
+    if (polling) return polling
+    polling = enqueue(cycle).catch(error => {
+      message = safeError(error)
+      return `刷新失败: ${message}`
+    }).finally(() => { polling = null })
+    return polling
+  }
+
+  const manualCheckin = (id?: string) => enqueue(async () => {
+    await scanAccounts()
+    const selected = states.get(id ?? currentId)
+    if (!selected?.auth) return '账号凭证不可用，请先登录'
+    return checkinAccount(selected, true)
+  })
+
+  const performAction = async (input: AccountAction) => {
+    if (input.action === 'refresh') {
+      message = null
+      return cycle()
+    }
+    await scanAccounts()
+    if (input.action === 'save') {
+      if (!live) throw new Error('请先登录 CodeBuddy CLI')
+      await vault.save(live)
+      message = '已保存当前账号'
+    } else if (input.action === 'import' || input.action === 'importBackups') {
+      const paths = input.action === 'import' ? [input.path?.trim() ?? ''] : await deps.previousBackupPaths()
+      if (!paths.length || paths.some(file => !file)) throw new Error('没有找到可导入的凭证文件')
+      let imported = 0
+      let failed = 0
+      for (const file of paths) {
+        try {
+          await vault.save(await deps.readAuth({ customPath: file }))
+          imported++
+        } catch (error) {
+          failed++
+          if (input.action === 'import') throw error
+        }
+      }
+      message = `已导入 ${imported} 个账号${failed ? `，${failed} 个文件导入失败` : ''}`
+    } else {
+      const id = input.id ?? ''
+      const state = states.get(id)
+      if (!state || (!state.saved && id !== currentId)) throw new Error('账号不存在')
+      switch (input.action) {
+        case 'remove':
+          if (!state.saved) throw new Error('账号尚未保存')
+          await vault.remove(id)
+          message = '已移除保存的账号'
+          break
+        case 'switch':
+          if (!live || !state.saved || !state.auth) throw new Error('请先登录 CLI，并选择已保存的账号')
+          if (!isCliSessionPath(live.sourcePath)) throw new Error('请将凭证路径设为 CodeBuddy CLI 的登录文件后再切换')
+          if (id !== currentId) {
+            await vault.save(live)
+            const expired = state.auth.expiresAt !== null && state.auth.expiresAt <= deps.now()
+            if (expired || (config.autoRenew && shouldRenewAuth(state.auth, deps.now()))) {
+              await refreshCredentials(id, state, true)
+              if (state.renewError) throw new Error(state.renewError)
+            }
+            await deps.replaceCurrentSession(live, state.auth!)
+          }
+          message = '已切换 CLI 账号'
+          break
+        case 'checkin':
+          message = await checkinAccount(state, true)
+          break
+        case 'renew':
+          if (!state.saved || !state.auth) throw new Error('请先保存账号')
+          await refreshCredentials(id, state, true)
+          message = state.renewError ?? '凭证续期成功'
+          break
+        default:
+          throw new Error('未知账号操作')
+      }
+    }
+    if (input.action === 'remove' || input.action === 'checkin' || input.action === 'renew') {
+      await scanAccounts()
+    } else {
+      await cycle()
+    }
+    return message
+  }
+
+  try { config = parseConfig(await orca.settings.get()) } catch { /* Use defaults. */ }
+  try {
+    const stored = await orca.storage.get(ACCOUNT_STATE_KEY)
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+      for (const [id, raw] of Object.entries(stored)) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+        const state = stateFor(id)
+        state.balance = parseBalanceCache(raw.balance)
+        state.checkin = parseCheckinCache(raw.checkin)
+      }
+    } else {
+      const legacy = stateFor(CURRENT_ACCOUNT_KEY)
+      legacy.balance = parseBalanceCache(await orca.storage.get(STORAGE_CACHE_KEY))
+      legacy.checkin = parseCheckinCache(await orca.storage.get(STORAGE_CHECKIN_KEY))
+    }
+  } catch (error) { orca.log(`读取缓存失败: ${safeError(error)}`) }
+
+  disposables.push(
+    orca.settings.onDidChange(() => {
+      void (async () => {
+        if (disposed) return
+        try { config = parseConfig(await orca.settings.get()); await runPoll() }
+        catch (error) { orca.log(safeError(error)) }
       })()
-    })
-  )
-
-  disposables.push(
-    orca.commands.register(REFRESH_COMMAND_ID, async (_args, context) => {
-      const outcome = await runRefresh({ manual: true, signal: context.signal })
-      return outcome.message
-    })
-  )
-
-  disposables.push(
-    orca.commands.register(CHECKIN_COMMAND_ID, async (_args, context) => {
-      const outcome = await runCheckin({ manual: true, signal: context.signal })
-      return outcome.message
+    }),
+    orca.commands.register(REFRESH_COMMAND_ID, () => runPoll()),
+    orca.commands.register(CHECKIN_COMMAND_ID, () => manualCheckin()),
+    orca.commands.register('open-accounts', async (_args, { signal }) => {
+      try {
+        await deps.openPanel(signal)
+      } catch (error) {
+        return `打开账号管理失败: ${safeError(error)}`
+      }
+    }),
+    orca.panels.handle('accounts.list', () => snapshot()),
+    orca.panels.handle('accounts.export', async input => {
+      if (!input || typeof input.id !== 'string') throw new Error('请选择要导出的账号')
+      const auth = await vault.get(input.id)
+      if (!auth.session) throw new Error('账号凭证内容为空')
+      const safeName = auth.accountName?.replace(/[^\p{L}\p{N}_-]+/gu, '-') || input.id.split(':')[1]
+      return {
+        fileName: `codebuddy-${safeName}.info`,
+        data: JSON.stringify(auth.session, null, 2)
+      }
+    }),
+    orca.panels.handle('accounts.exportAll', async () => {
+      const ids = await vault.ids()
+      const accounts = []
+      for (const id of ids) accounts.push((await vault.get(id)).session)
+      if (accounts.length === 0) throw new Error('没有已保存的账号可导出')
+      const date = new Date(deps.now()).toISOString().slice(0, 10)
+      return {
+        fileName: `codebuddy-accounts-${date}.json`,
+        data: JSON.stringify({ format: 'codebuddy-account-backup', version: 1, accounts }, null, 2)
+      }
+    }),
+    orca.panels.handle('accounts.importFile', async input => {
+      if (!input || typeof input.data !== 'string' || input.data.length > 1024 * 1024) {
+        throw new Error('凭证文件无效或超过 1 MiB')
+      }
+      const parsed: unknown = JSON.parse(input.data)
+      const object = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : null
+      const sessions = object?.format === 'codebuddy-account-backup' && object.version === 1
+        ? object.accounts
+        : [parsed]
+      if (!Array.isArray(sessions) || sessions.length === 0 || sessions.length > 50) {
+        throw new Error('账号备份文件格式异常或账号数超出限制')
+      }
+      const imported = sessions.map(session => parseAuthSession(session, '导入的凭证文件'))
+      if (imported.some(auth => auth.domain !== 'www.codebuddy.cn' || !auth.session)) {
+        throw new Error('备份文件包含不支持的账号凭证')
+      }
+      for (const auth of imported) await vault.save(auth)
+      message = `已导入 ${imported.length} 个账号`
+      await cycle()
+      return snapshot()
+    }),
+    orca.panels.handle('accounts.action', async input => {
+      try {
+        await enqueue(() => performAction(input))
+      } catch (error) {
+        message = safeError(error)
+        await publish()
+      }
+      return snapshot()
     })
   )
 
   activeSession = {
-    dispose: () => {
+    dispose: async () => {
       disposed = true
-      clearPollTimer()
-      activeRefreshAbort?.abort()
-      activeRefreshAbort = null
-      activeCheckinAbort?.abort()
-      activeCheckinAbort = null
-      while (disposables.length > 0) {
-        const d = disposables.pop()
-        try {
-          d?.dispose()
-        } catch {
-          // ignore cleanup errors
-        }
-      }
+      lifecycle.abort()
+      if (timer !== null) clearTimeout(timer)
+      for (const disposable of disposables) disposable.dispose()
+      await queue
     }
   }
 
-  await updateAllStatusBar()
-
-  void runRefresh({ manual: false })
-  maybeSyncCheckin()
+  await publish()
+  void runPoll()
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
   if (activeSession) {
-    activeSession.dispose()
+    const previous = activeSession
     activeSession = null
+    await previous.dispose()
   }
 }

@@ -1,4 +1,4 @@
-import type { AuthInfo } from './auth.ts'
+import { DEFAULT_DOMAIN, parseAuthSession, sanitizeDomain, type AuthInfo } from './auth.ts'
 import { formatCredit } from './config.ts'
 
 const BILLING_PATH = '/billing/meter/get-user-resource-summary'
@@ -6,6 +6,67 @@ const CHECKIN_STATUS_PATH = '/v2/billing/meter/checkin-activity-status'
 const DAILY_CHECKIN_PATH = '/v2/billing/meter/daily-checkin'
 export const ALREADY_CHECKED_IN_CODE = 10001
 export const DEFAULT_TIMEOUT_MS = 8000
+export class AuthRejectedError extends Error {}
+export const AUTH_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000
+const AUTH_REFRESH_WINDOW_MS = 7 * AUTH_REFRESH_INTERVAL_MS
+
+export function canRenewAuth(auth: AuthInfo): boolean {
+  return Boolean(auth.session && auth.accountId && auth.refreshToken && auth.domain === DEFAULT_DOMAIN)
+}
+
+export function shouldRenewAuth(auth: AuthInfo, now: number): boolean {
+  return canRenewAuth(auth) && (
+    (auth.expiresAt !== null && auth.expiresAt - now <= AUTH_REFRESH_WINDOW_MS) ||
+    (auth.refreshExpiresAt !== undefined && auth.refreshExpiresAt - now <= AUTH_REFRESH_WINDOW_MS) ||
+    now - (auth.lastRefreshTime ?? 0) >= AUTH_REFRESH_INTERVAL_MS
+  )
+}
+
+export async function renewAuth(auth: AuthInfo, options: ApiRequestOptions = {}): Promise<AuthInfo> {
+  if (!canRenewAuth(auth)) throw new Error('此账号不支持自动续期，请重新登录 CodeBuddy CLI')
+  const now = options.now ?? Date.now
+  if (auth.refreshExpiresAt !== undefined && auth.refreshExpiresAt <= now()) {
+    throw new Error('刷新凭证已过期，请重新登录并保存账号')
+  }
+  const response = await (options.fetchImpl ?? fetch)(`https://${DEFAULT_DOMAIN}/v2/plugin/auth/token/refresh`, {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      'X-Domain': auth.domain,
+      'X-User-Id': auth.accountId!.split(':')[1],
+      'X-Refresh-Token': auth.refreshToken!,
+      'X-Auth-Refresh-Source': 'plugin'
+    },
+    body: '{}'
+  })
+  if (response.status === 401 || response.status === 403) {
+    throw new Error('刷新凭证已失效，请重新登录并保存账号')
+  }
+  if (!response.ok) throw new Error(`凭证续期失败 (HTTP ${response.status})`)
+  let body: Record<string, unknown> | null
+  try { body = asObject(await response.json()) }
+  catch { throw new Error('凭证续期接口返回了无效 JSON') }
+  const next = asObject(body?.data)
+  if (body?.code !== 0 || !next || typeof next.accessToken !== 'string' || !next.accessToken ||
+    typeof next.refreshToken !== 'string' || !next.refreshToken || (next.domain && next.domain !== auth.domain)) {
+    throw new Error('凭证续期接口返回异常')
+  }
+  const refreshedAt = now()
+  const expiry = toFiniteNumber(next.expiresAt) || refreshedAt + toFiniteNumber(next.expiresIn) * 1000
+  const refreshExpiry = toFiniteNumber(next.refreshExpiresAt) || refreshedAt + toFiniteNumber(next.refreshExpiresIn) * 1000
+  if (expiry <= refreshedAt || refreshExpiry <= refreshedAt) throw new Error('凭证续期返回的有效期异常')
+  return parseAuthSession({
+    ...auth.session,
+    auth: {
+      ...asObject(auth.session?.auth), ...next, domain: auth.domain,
+      expiresAt: expiry, refreshExpiresAt: refreshExpiry, lastRefreshTime: refreshedAt
+    }
+  }, auth.sourcePath)
+}
 
 export interface FetchBalanceResult {
   credits: number
@@ -60,6 +121,8 @@ async function postJson(
   endpointPath: string,
   options: ApiRequestOptions = {}
 ): Promise<JsonPostResponse> {
+  const origin = `https://${sanitizeDomain(auth.domain)}`
+  const url = `${origin}${endpointPath}`
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const platform = options.platform ?? process.platform
@@ -84,12 +147,10 @@ async function postJson(
     controller.abort()
   }, timeoutMs)
 
-  const origin = `https://${auth.domain}`
-  const url = `${origin}${endpointPath}`
-
   try {
     const response = await fetchImpl(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -104,7 +165,7 @@ async function postJson(
     })
 
     if (response.status === 401 || response.status === 403) {
-      throw new Error('登录凭证已过期或无权限，请重新登录 CodeBuddy')
+      throw new AuthRejectedError('登录凭证已过期或无权限，请重新登录 CodeBuddy')
     }
 
     let parsed: Record<string, unknown> | null = null

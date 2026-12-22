@@ -1,5 +1,4 @@
 export const STATUS_BAR_ITEM_ID = 'balance'
-export const CHECKIN_STATUS_BAR_ITEM_ID = 'checkin'
 export const REFRESH_COMMAND_ID = 'refresh'
 export const CHECKIN_COMMAND_ID = 'checkin'
 export const STORAGE_CACHE_KEY = 'lastBalance'
@@ -13,6 +12,7 @@ export interface PluginConfig {
   dangerThreshold: number
   labelPrefix: string
   autoCheckin: boolean
+  autoRenew: boolean
   notifyOnCheckin: boolean
   authFilePath: string
 }
@@ -38,8 +38,9 @@ export const DEFAULT_CONFIG: PluginConfig = {
   refreshIntervalSeconds: 60,
   warningThreshold: 100,
   dangerThreshold: 20,
-  labelPrefix: 'CB:',
+  labelPrefix: 'CBC:',
   autoCheckin: true,
+  autoRenew: true,
   notifyOnCheckin: true,
   authFilePath: ''
 }
@@ -65,10 +66,11 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
       ? rawDanger
       : DEFAULT_CONFIG.dangerThreshold
 
-  const labelPrefix =
+  const savedLabelPrefix =
     typeof source.labelPrefix === 'string'
       ? source.labelPrefix.trim().slice(0, 16)
       : DEFAULT_CONFIG.labelPrefix
+  const labelPrefix = savedLabelPrefix === 'CB:' ? DEFAULT_CONFIG.labelPrefix : savedLabelPrefix
 
   const autoCheckin =
     typeof source.autoCheckin === 'boolean' ? source.autoCheckin : DEFAULT_CONFIG.autoCheckin
@@ -87,6 +89,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
     dangerThreshold,
     labelPrefix,
     autoCheckin,
+    autoRenew: typeof source.autoRenew === 'boolean' ? source.autoRenew : DEFAULT_CONFIG.autoRenew,
     notifyOnCheckin,
     authFilePath
   }
@@ -180,9 +183,19 @@ export function resolveTone(
   return 'neutral'
 }
 
-export function formatStatusText(prefix: string, valueText: string): string {
+export function formatStatusText(prefix: string, valueText: string, accountName?: string | null): string {
   const trimmed = prefix.trim()
-  return trimmed.length > 0 ? `${trimmed} ${valueText}` : valueText
+  const name = accountName?.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim()
+  if (!trimmed || !name) return trimmed ? `${trimmed} ${valueText}` : valueText
+
+  const label = trimmed.replace(/[:：]$/, '').trimEnd()
+  const separator = trimmed.endsWith('：') ? '：' : ':'
+  const nameLimit = 64 - `${label}[]${separator} ${valueText}`.length
+  if (nameLimit < 2) return `${trimmed} ${valueText}`
+  const shortName = name.length > nameLimit
+    ? `${name.slice(0, nameLimit - 1).replace(/[\uD800-\uDBFF]$/, '')}…`
+    : name
+  return `${label}[${shortName}]${separator} ${valueText}`
 }
 
 export function formatTimestamp(ms: number): string {
@@ -198,10 +211,6 @@ export function getBeijingDateString(ms: number): string {
   const shifted = new Date(ms + BEIJING_OFFSET_MS)
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`
-}
-
-export function shouldShowCheckinButton(checkin: CheckinCache | null, todayDate: string): boolean {
-  return Boolean(checkin && checkin.date === todayDate && checkin.active && !checkin.checkedIn)
 }
 
 export interface TooltipOptions {
@@ -263,25 +272,8 @@ export function buildTooltip(options: TooltipOptions): string {
   lines.push(
     refreshing
       ? '正在刷新积分余额...'
-      : `自动刷新: 每 ${config.refreshIntervalSeconds} 秒 · 点击立即刷新`
+      : `自动刷新: 每 ${config.refreshIntervalSeconds} 秒 · 点击打开账号管理`
   )
 
-  return lines.join('\n')
-}
-
-export function buildCheckinTooltip(options: {
-  checkin: CheckinCache | null
-  lastCheckinError: string | null
-  checkingIn: boolean
-}): string {
-  const { checkin, lastCheckinError, checkingIn } = options
-  const lines: string[] = ['WorkBuddy 每日签到']
-  if (checkin?.credit && checkin.credit > 0) {
-    lines.push(`今日可领: +${formatCredit(checkin.credit)} 积分`)
-  }
-  if (lastCheckinError) {
-    lines.push(`最近失败: ${lastCheckinError}`)
-  }
-  lines.push(checkingIn ? '正在签到...' : '点击立即签到（签完自动隐藏）')
   return lines.join('\n')
 }

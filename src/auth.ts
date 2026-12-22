@@ -4,6 +4,13 @@ import path from 'node:path'
 
 export const DEFAULT_DOMAIN = 'www.codebuddy.cn'
 
+const OFFICIAL_AUTH_DOMAINS = new Set([
+  DEFAULT_DOMAIN,
+  'codebuddy.cn',
+  'www.workbuddy.cn',
+  'www.workbuddy.ai'
+])
+
 const AUTH_DIR_SEGMENTS = ['CodeBuddyExtension', 'Data', 'Public', 'auth'] as const
 const AUTH_FILENAMES = ['Tencent-Cloud.coding-copilot.info', 'workbuddy-desktop.info'] as const
 
@@ -13,6 +20,11 @@ export interface AuthInfo {
   expiresAt: number | null
   accountName: string | null
   sourcePath: string
+  accountId?: string
+  refreshToken?: string
+  refreshExpiresAt?: number
+  lastRefreshTime?: number
+  session?: Record<string, unknown>
 }
 
 export interface ResolveAuthPathOptions {
@@ -99,18 +111,14 @@ export function getCandidateAuthPaths(options: ResolveAuthPathOptions = {}): str
 }
 
 export function sanitizeDomain(rawDomain: unknown): string {
-  if (typeof rawDomain !== 'string') {
-    return DEFAULT_DOMAIN
+  if (rawDomain == null) return DEFAULT_DOMAIN
+  const hostname = typeof rawDomain === 'string'
+    ? /^(?:https?:\/\/)?([a-z0-9.-]+)(?:\/[^\\\s]*)?$/i.exec(rawDomain.trim())?.[1].toLowerCase()
+    : undefined
+  if (!hostname || !OFFICIAL_AUTH_DOMAINS.has(hostname)) {
+    throw new Error('凭证域名不在支持列表中，请使用官方 CodeBuddy 或 WorkBuddy 登录凭证')
   }
-  const stripped = rawDomain
-    .trim()
-    .replace(/^https?:\/\//i, '')
-    .replace(/\/.*$/, '')
-
-  if (/^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+$/.test(stripped)) {
-    return stripped
-  }
-  return DEFAULT_DOMAIN
+  return hostname
 }
 
 function isNotFoundError(err: unknown): boolean {
@@ -160,6 +168,10 @@ export async function readCodeBuddyAuth(options: ReadAuthOptions = {}): Promise<
     throw new Error(`CodeBuddy 凭证文件 JSON 解析失败 (${matchedPath})`)
   }
 
+  return parseAuthSession(parsed, matchedPath)
+}
+
+export function parseAuthSession(parsed: unknown, matchedPath: string): AuthInfo {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`CodeBuddy 凭证文件结构异常 (${matchedPath})`)
   }
@@ -186,12 +198,20 @@ export async function readCodeBuddyAuth(options: ReadAuthOptions = {}): Promise<
     typeof account?.nickname === 'string' && account.nickname.trim().length > 0
       ? account.nickname.trim()
       : null
+  const uid = typeof account?.uid === 'string' && /^[\w-]{1,128}$/.test(account.uid)
+    ? account.uid
+    : undefined
 
   return {
     accessToken,
     domain,
     expiresAt,
     accountName,
-    sourcePath: matchedPath
+    sourcePath: matchedPath,
+    ...(uid ? { accountId: `${domain.toLowerCase()}:${uid}` } : {}),
+    ...(typeof auth?.refreshToken === 'string' && auth.refreshToken ? { refreshToken: auth.refreshToken } : {}),
+    ...(typeof auth?.refreshExpiresAt === 'number' && Number.isFinite(auth.refreshExpiresAt) ? { refreshExpiresAt: auth.refreshExpiresAt } : {}),
+    ...(typeof auth?.lastRefreshTime === 'number' && Number.isFinite(auth.lastRefreshTime) ? { lastRefreshTime: auth.lastRefreshTime } : {}),
+    session: root
   }
 }

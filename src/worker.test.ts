@@ -1,20 +1,23 @@
 import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  AuthRejectedError,
   buildUserAgent,
   fetchCheckinStatus,
   fetchCreditBalance,
+  renewAuth,
+  shouldRenewAuth,
   submitDailyCheckin
 } from './api.ts'
-import { expandHome, getCandidateAuthPaths, readCodeBuddyAuth, sanitizeDomain } from './auth.ts'
+import { expandHome, getCandidateAuthPaths, parseAuthSession, readCodeBuddyAuth, sanitizeDomain } from './auth.ts'
+import { ACCOUNT_IDS_KEY } from './accounts.ts'
+import type { AuthInfo } from './auth.ts'
 import {
   buildTooltip,
-  CHECKIN_STATUS_BAR_ITEM_ID,
   formatCredit,
   formatStatusText,
   getBeijingDateString,
   parseConfig,
   resolveTone,
-  shouldShowCheckinButton,
   STATUS_BAR_ITEM_ID,
   STORAGE_CACHE_KEY,
   STORAGE_CHECKIN_KEY
@@ -46,6 +49,191 @@ afterEach(() => {
   workerModule.resetRuntimeDepsForTest()
 })
 
+function sampleAccount(uid: string, now: number, refreshed = now): AuthInfo {
+  return parseAuthSession({
+    account: { uid, nickname: uid },
+    auth: {
+      domain: 'www.codebuddy.cn', accessToken: `access-${uid}-${refreshed}`,
+      refreshToken: `refresh-${uid}-${refreshed}`, lastRefreshTime: refreshed,
+      expiresAt: refreshed + 28 * 86400000, refreshExpiresAt: refreshed + 30 * 86400000
+    }
+  }, '/mock/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info')
+}
+
+describe('multi-account management and renewal', () => {
+  test('renews using the correct endpoint and rotates both tokens', async () => {
+    const auth = sampleAccount('alice', MOCK_NOW_MS, MOCK_NOW_MS - 86400000)
+    assert.equal(shouldRenewAuth(auth, MOCK_NOW_MS), true)
+    const renewed = await renewAuth(auth, {
+      now: () => MOCK_NOW_MS,
+      fetchImpl: (async (url, init) => {
+        assert.equal(url, 'https://www.codebuddy.cn/v2/plugin/auth/token/refresh')
+        assert.equal(new Headers(init?.headers).get('X-Refresh-Token'), auth.refreshToken)
+        assert.equal(new Headers(init?.headers).get('X-User-Id'), 'alice')
+        assert.equal(init?.redirect, 'error')
+        return new Response(JSON.stringify({ code: 0, data: {
+          accessToken: 'next-access', refreshToken: 'next-refresh', expiresIn: 2419200, refreshExpiresIn: 2592000
+        } }))
+      }) as typeof fetch
+    })
+    assert.equal(renewed.accountId, auth.accountId)
+    assert.equal(renewed.accessToken, 'next-access')
+    assert.equal(renewed.refreshToken, 'next-refresh')
+    assert.equal(renewed.expiresAt, MOCK_NOW_MS + 28 * 86400000)
+    assert.equal(shouldRenewAuth(renewed, MOCK_NOW_MS), false)
+  })
+
+  test('signs each account once per Beijing day and saves rotated credentials across restart', async () => {
+    let now = MOCK_NOW_MS
+    let current = sampleAccount('alice', now)
+    const saved = sampleAccount('bob', now, now - 86400000)
+    const signins: string[] = []
+    const renewals: string[] = []
+    const aliceId = current.accountId!
+    const bobId = saved.accountId!
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [aliceId, bobId] },
+      secrets: {
+        [`account:${aliceId}`]: JSON.stringify(current.session),
+        [`account:${bobId}`]: JSON.stringify(saved.session)
+      },
+      settings: { autoCheckin: true, autoRenew: true }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false, now: () => now, readAuth: async () => current,
+      replaceCurrentSession: async (_previous, next) => { current = { ...next, sourcePath: current.sourcePath } },
+      renewAuth: async auth => {
+        renewals.push(auth.accountId!)
+        return sampleAccount(auth.accountName!, now)
+      },
+      fetchBalance: async auth => ({ credits: auth.accountId === aliceId ? 1000 : 2000, formatted: auth.accountId === aliceId ? '1000' : '2000' }),
+      fetchCheckinStatus: async () => ({ ...CHECKED_IN_STATUS, todayCheckedIn: false }),
+      submitDailyCheckin: async auth => {
+        signins.push(auth.accountId!)
+        return { status: 'checked_in', credit: 100, streakDays: 3, message: '签到成功' }
+      }
+    })
+    let worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    assert.deepEqual(signins.sort(), [aliceId, bobId].sort())
+    assert.deepEqual(renewals, [bobId])
+    const first = await worker.request('accounts.list', {})
+    assert.equal(first.accounts.length, 2)
+    assert.equal(first.accounts.find(account => account.current)?.id, aliceId)
+    assert.equal(updatesFor(host, STATUS_BAR_ITEM_ID).at(-1)?.text, 'CBC[alice]: 1000')
+    assert.ok(!JSON.stringify(first).includes(saved.refreshToken!))
+    assert.equal(JSON.parse(String(host.data().secrets[`account:${bobId}`])).auth.refreshToken, `refresh-bob-${now}`)
+    await worker.request('accounts.action', { action: 'switch', id: bobId })
+    assert.equal(current.accountId, bobId)
+    assert.equal(updatesFor(host, STATUS_BAR_ITEM_ID).at(-1)?.text, 'CBC[bob]: 2000')
+    assert.equal(signins.length, 2)
+    await worker.deactivate()
+    worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    assert.equal(signins.length, 2)
+    assert.equal(renewals.length, 1)
+    now += 86400000
+    await worker.command('refresh')
+    assert.equal(signins.length, 4)
+    assert.equal(renewals.length, 3)
+    await worker.deactivate()
+  })
+
+  test('renews an account rejected before expiry and continues when another account cannot renew', async () => {
+    const alice = sampleAccount('alice', MOCK_NOW_MS, MOCK_NOW_MS - 86400000)
+    const bob = sampleAccount('bob', MOCK_NOW_MS, MOCK_NOW_MS - 1000)
+    const savedAccounts = [alice, bob]
+    const updatedBob = sampleAccount('bob', MOCK_NOW_MS)
+    const checked: string[] = []
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: savedAccounts.map(auth => auth.accountId!) },
+      secrets: Object.fromEntries(savedAccounts.map(auth => [`account:${auth.accountId}`, JSON.stringify(auth.session)]))
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false, now: () => MOCK_NOW_MS,
+      readAuth: async () => { throw new Error('未登录 CLI') },
+      renewAuth: async auth => {
+        if (auth.accountId === alice.accountId) throw new Error('刷新凭证已失效')
+        return updatedBob
+      },
+      fetchBalance: async auth => {
+        if (auth.accessToken !== updatedBob.accessToken) throw new AuthRejectedError('访问凭证已失效')
+        return { credits: 2000, formatted: '2000' }
+      },
+      fetchCheckinStatus: async auth => {
+        if (auth.accessToken !== updatedBob.accessToken) throw new AuthRejectedError('访问凭证已失效')
+        checked.push(auth.accountId!)
+        return CHECKED_IN_STATUS
+      }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const snapshot = await worker.request('accounts.list', {})
+    assert.equal(snapshot.accounts.find(account => account.id === alice.accountId)?.error, '刷新凭证已失效')
+    assert.equal(snapshot.accounts.find(account => account.id === bob.accountId)?.balance, '2000')
+    assert.deepEqual(checked, [bob.accountId])
+    await worker.deactivate()
+  })
+
+  test('automatically imports account backups from the profiles folder on plugin startup', async () => {
+    const current = sampleAccount('active-user', MOCK_NOW_MS)
+    const first = sampleAccount('backup-one', MOCK_NOW_MS)
+    const second = sampleAccount('backup-two', MOCK_NOW_MS)
+    const backups = new Map([
+      ['/profiles/one/Tencent-Cloud.coding-copilot.info', first],
+      ['/profiles/two/Tencent-Cloud.coding-copilot.info', second]
+    ])
+    const host = mockHost({ settings: { autoCheckin: false, autoRenew: false } })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      readAuth: async options => options?.customPath ? backups.get(options.customPath)! : current,
+      previousBackupPaths: async () => [...backups.keys()],
+      fetchBalance: async () => ({ credits: 20, formatted: '20' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const snapshot = await worker.request('accounts.list', {})
+    assert.deepEqual(snapshot.accounts.map(account => account.id).sort(), [
+      current.accountId, first.accountId, second.accountId
+    ].sort())
+    assert.ok(host.data().secrets[`account:${first.accountId}`])
+    await worker.deactivate()
+  })
+
+  test('exports a saved credential and imports the selected file contents', async () => {
+    const saved = sampleAccount('portable-user', MOCK_NOW_MS)
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [saved.accountId!] },
+      secrets: { [`account:${saved.accountId}`]: JSON.stringify(saved.session) },
+      settings: { autoCheckin: false, autoRenew: false }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      readAuth: async () => saved,
+      fetchBalance: async () => ({ credits: 30, formatted: '30' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    const exported = await worker.request('accounts.export', { id: saved.accountId! })
+    assert.equal(exported.fileName, 'codebuddy-portable-user.info')
+    assert.deepEqual(JSON.parse(exported.data), saved.session)
+    const all = await worker.request('accounts.exportAll', {})
+    const bundle = JSON.parse(all.data) as { format: string; version: number; accounts: unknown[] }
+    assert.equal(bundle.format, 'codebuddy-account-backup')
+    assert.equal(bundle.accounts.length, 1)
+    const result = await worker.request('accounts.importFile', { data: all.data })
+    assert.equal(result.accounts[0].id, saved.accountId)
+    await assert.rejects(worker.request('accounts.importFile', { data: '{invalid' }))
+    await assert.rejects(worker.request('accounts.importFile', { data: JSON.stringify({
+      format: 'codebuddy-account-backup', version: 1,
+      accounts: [saved.session, { auth: { accessToken: 'not-saved', domain: 'example.org' } }]
+    }) }))
+    assert.equal(JSON.parse(String(host.data().secrets[`account:${saved.accountId}`])).account.uid, 'portable-user')
+    await worker.deactivate()
+  })
+})
+
 describe('config helpers', () => {
   test('formats credit numbers without trailing zeros', () => {
     assert.equal(formatCredit(2077.83), '2077.83')
@@ -73,37 +261,13 @@ describe('config helpers', () => {
     assert.equal(getBeijingDateString(Date.UTC(2026, 11, 18, 3, 0, 0)), '2026-12-18')
   })
 
-  test('decides checkin button visibility accurately', () => {
-    assert.equal(shouldShowCheckinButton(null, MOCK_TODAY), false)
-    assert.equal(
-      shouldShowCheckinButton(
-        { date: MOCK_TODAY, active: true, checkedIn: false, updatedAt: MOCK_NOW_MS },
-        MOCK_TODAY
-      ),
-      true
-    )
-    assert.equal(
-      shouldShowCheckinButton(
-        { date: MOCK_TODAY, active: true, checkedIn: true, updatedAt: MOCK_NOW_MS },
-        MOCK_TODAY
-      ),
-      false
-    )
-    assert.equal(
-      shouldShowCheckinButton(
-        { date: '2026-12-17', active: true, checkedIn: false, updatedAt: MOCK_NOW_MS },
-        MOCK_TODAY
-      ),
-      false
-    )
-  })
-
   test('parses and clamps settings safely including checkin options', () => {
     const defaults = parseConfig(undefined)
     assert.equal(defaults.refreshIntervalSeconds, 60)
     assert.equal(defaults.warningThreshold, 100)
     assert.equal(defaults.dangerThreshold, 20)
-    assert.equal(defaults.labelPrefix, 'CB:')
+    assert.equal(defaults.labelPrefix, 'CBC:')
+    assert.equal(parseConfig({ labelPrefix: 'CB:' }).labelPrefix, 'CBC:')
     assert.equal(defaults.autoCheckin, true)
     assert.equal(defaults.notifyOnCheckin, true)
     assert.equal(defaults.authFilePath, '')
@@ -127,9 +291,14 @@ describe('config helpers', () => {
   })
 
   test('formats status text with and without prefix', () => {
-    assert.equal(formatStatusText('CB:', '2077.83'), 'CB: 2077.83')
+    assert.equal(formatStatusText('CBC:', '2077.83'), 'CBC: 2077.83')
     assert.equal(formatStatusText('CB', '2077.83'), 'CB 2077.83')
-    assert.equal(formatStatusText('', '2077.83'), '2077.83')
+    assert.equal(formatStatusText('', '2077.83', 'ming'), '2077.83')
+    assert.equal(formatStatusText('CBC:', '2077.83', 'ming'), 'CBC[ming]: 2077.83')
+    assert.equal(formatStatusText('积分：', '--', ' 账号\nA '), '积分[账号 A]： --')
+    const longText = formatStatusText('CBC:', '2077.83', '🦊'.repeat(40))
+    assert.ok(longText.length <= 64)
+    assert.ok(longText.endsWith('…]: 2077.83'))
   })
 
   test('builds tooltip with account, checkin status, alert, and error info', () => {
@@ -217,9 +386,23 @@ describe('auth path resolution and reading', () => {
 
   test('sanitizes domain safely', () => {
     assert.equal(sanitizeDomain('www.codebuddy.cn'), 'www.codebuddy.cn')
-    assert.equal(sanitizeDomain('https://www.codebuddy.cn/foo'), 'www.codebuddy.cn')
-    assert.equal(sanitizeDomain('invalid host/../../x'), 'www.codebuddy.cn')
+    assert.equal(sanitizeDomain('https://WWW.CODEBUDDY.CN/foo'), 'www.codebuddy.cn')
+    assert.equal(sanitizeDomain('codebuddy.cn'), 'codebuddy.cn')
+    assert.equal(sanitizeDomain('www.workbuddy.cn'), 'www.workbuddy.cn')
+    assert.equal(sanitizeDomain('www.workbuddy.ai'), 'www.workbuddy.ai')
     assert.equal(sanitizeDomain(null), 'www.codebuddy.cn')
+    for (const domain of ['example.org', 'www.codebuddy.cn.example.org', 'www.codebuddy.cn.',
+      'https://www.codebuddy.cn@example.org', 'www.codebuddy.cn:443', 'www.workbuddy.cn\\example.org',
+      'invalid host/../../x', '']) {
+      assert.throws(() => sanitizeDomain(domain), /凭证域名不在支持列表/)
+    }
+  })
+
+  test('rejects an untrusted domain when reading a custom credential file', async () => {
+    await assert.rejects(readCodeBuddyAuth({
+      customPath: '/fixture/credentials.info',
+      readFile: async () => JSON.stringify({ auth: { accessToken: 'fixture-token', domain: 'example.org' } })
+    }), /凭证域名不在支持列表/)
   })
 
   test('reads accessToken, domain, and account nickname from auth JSON', async () => {
@@ -267,6 +450,19 @@ describe('auth path resolution and reading', () => {
 })
 
 describe('billing & checkin API client', () => {
+  test('rejects untrusted billing and checkin destinations before calling fetch', async () => {
+    const auth = { accessToken: 'fixture-token', domain: 'www.codebuddy.cn.example.org', expiresAt: null }
+    let fetchCalls = 0
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls++
+      return new Response('{}')
+    }
+    for (const request of [fetchCreditBalance, fetchCheckinStatus, submitDailyCheckin]) {
+      await assert.rejects(request(auth, { fetchImpl }), /凭证域名不在支持列表/)
+    }
+    assert.equal(fetchCalls, 0)
+  })
+
   test('parses TotalCredits from valid response and sets expected headers', async () => {
     let capturedUrl = ''
     let capturedHeaders: Record<string, string> = {}
@@ -418,20 +614,18 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
 
     const balanceUpdates = updatesFor(host, STATUS_BAR_ITEM_ID)
     assert.ok(balanceUpdates.length >= 2)
-    assert.equal(balanceUpdates[0].text, 'CB: 1500')
+    assert.equal(balanceUpdates[0].text, 'CBC: 1500')
     const lastBalance = balanceUpdates[balanceUpdates.length - 1]
-    assert.equal(lastBalance.text, 'CB: 2077.83')
+    assert.equal(lastBalance.text, 'CBC[ming]: 2077.83')
     assert.equal(lastBalance.tone, 'neutral')
     assert.ok(String(lastBalance.tooltip).includes('账号: ming'))
 
-    const checkinUpdates = updatesFor(host, CHECKIN_STATUS_BAR_ITEM_ID)
-    assert.ok(checkinUpdates.length >= 1)
-    assert.equal(checkinUpdates[checkinUpdates.length - 1].visible, false)
+    assert.ok(String(lastBalance.tooltip).includes('点击打开账号管理'))
 
     await worker.deactivate()
   })
 
-  test('auto-checks in when enabled, hides checkin button, refreshes balance, and notifies', async () => {
+  test('auto-checks in when enabled, refreshes balance, and notifies', async () => {
     let balanceCalls = 0
     let checkinSubmitCalls = 0
 
@@ -484,11 +678,10 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
     assert.ok(balanceCalls >= 2)
     assert.deepEqual(worker.refusals, [])
 
-    const checkinUpdates = updatesFor(host, CHECKIN_STATUS_BAR_ITEM_ID)
-    assert.equal(checkinUpdates[checkinUpdates.length - 1].visible, false)
+    assert.equal((await worker.request('accounts.list', {})).accounts[0].checkin, 'checked')
 
     const balanceUpdates = updatesFor(host, STATUS_BAR_ITEM_ID)
-    assert.equal(balanceUpdates[balanceUpdates.length - 1].text, 'CB: 2165.78')
+    assert.equal(balanceUpdates[balanceUpdates.length - 1].text, 'CBC[ming]: 2165.78')
 
     const notifs = host.callsOf('notifications.show')
     assert.equal(notifs.length, 1)
@@ -504,7 +697,7 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
     await worker.deactivate()
   })
 
-  test('shows CB签到 button when autoCheckin is disabled, then hides after manual checkin', async () => {
+  test('allows checkin from the account list when automatic checkin is disabled', async () => {
     let submitted = false
 
     workerModule.setRuntimeDepsForTest({
@@ -550,24 +743,39 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
     const worker = await mountWorker(workerModule, { host })
     await new Promise((resolve) => setTimeout(resolve, 25))
 
-    // Before clicking: button is visible, no auto-submit happened
     assert.equal(submitted, false)
-    const beforeCheckinUpdates = updatesFor(host, CHECKIN_STATUS_BAR_ITEM_ID)
-    assert.equal(beforeCheckinUpdates[beforeCheckinUpdates.length - 1].visible, true)
-    assert.equal(beforeCheckinUpdates[beforeCheckinUpdates.length - 1].text, 'CB签到')
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.checkin, 'pending')
 
-    // User clicks CB签到 button -> triggers checkin command
-    const toastResult = await worker.command('checkin')
+    const result = await worker.request('accounts.action', { action: 'checkin', id: account.id })
     assert.equal(submitted, true)
-    assert.ok(String(toastResult).includes('签到成功'))
-    assert.ok(String(toastResult).includes('2165.78'))
-
-    // After clicking: button auto-hides, balance updated, no duplicate OS notification on manual click
-    const afterCheckinUpdates = updatesFor(host, CHECKIN_STATUS_BAR_ITEM_ID)
-    assert.equal(afterCheckinUpdates[afterCheckinUpdates.length - 1].visible, false)
+    assert.ok(result.message?.includes('签到成功'))
+    assert.equal(result.accounts[0].balance, '2165.78')
+    assert.equal(result.accounts[0].checkin, 'checked')
     assert.equal(host.callsOf('notifications.show').length, 0)
     assert.deepEqual(worker.refusals, [])
 
+    await worker.deactivate()
+  })
+
+  test('opens account management from the status bar command without refreshing balances', async () => {
+    let opened = false
+    let refreshCount = 0
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => {
+        refreshCount++
+        return { credits: 500, formatted: '500' }
+      },
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      openPanel: async () => { opened = true }
+    })
+    const worker = await mountWorker(workerModule)
+    await worker.command('refresh')
+    await worker.command('open-accounts')
+    assert.equal(opened, true)
+    assert.equal(refreshCount, 1)
     await worker.deactivate()
   })
 
@@ -615,7 +823,7 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
     assert.ok(String(cmdResult).includes('刷新失败'))
     const balanceUpdates = updatesFor(host, STATUS_BAR_ITEM_ID)
     const last = balanceUpdates[balanceUpdates.length - 1]
-    assert.equal(last.text, 'CB: 18')
+    assert.equal(last.text, 'CBC: 18')
     assert.equal(last.tone, 'danger')
     assert.ok(String(last.tooltip).includes('未找到 CodeBuddy 凭证文件'))
     assert.deepEqual(worker.refusals, [])
