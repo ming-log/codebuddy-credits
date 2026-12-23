@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "codebuddy-credits",
   "name": "CodeBuddy 积分余额（非官方）",
-  "version": "0.4.1",
-  "description": "面向 CodeBuddy CLI 的非官方 Orca 插件，提供多账号管理、积分余额、每日签到和凭证续期。",
+  "version": "0.5.0",
+  "description": "面向 CodeBuddy CLI 的非官方 Orca 插件，提供多账号管理、积分余额、套餐标签、每日签到、自动刷活跃、活跃日历与补签、猫猫自动旅行、邀请链接与记录和凭证续期。",
   "author": {
     "name": "ming",
     "url": "https://github.com/ming-log"
@@ -122,6 +122,20 @@
         "key": "autoCheckin",
         "title": "启用 WorkBuddy 每日自动签到",
         "description": "按北京时间每天为当前账号及所有已保存账号检测并领取签到积分。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoActivity",
+        "title": "启用 WorkBuddy 自动刷活跃",
+        "description": "按北京时间每天检查活跃状态；今天尚未活跃时，自动使用最便宜的模型发送一次“你好”对话以点亮活跃。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoTravel",
+        "title": "启用猫猫自动旅行",
+        "description": "每天自动派出 Buddy 旅行（优先选择当前可用地点），到达后自动领取旅行奖励；需先在 WorkBuddy 中领养 Buddy。",
         "type": "boolean",
         "default": true
       },

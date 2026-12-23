@@ -1,4 +1,4 @@
-import type { CreditPackage } from './packages.ts'
+import type { CreditPackage, PlanInfo } from './packages.ts'
 
 export type AccountView = {
   id: string
@@ -10,14 +10,20 @@ export type AccountView = {
   saved: boolean
   balance: string | null
   credits: number | null
+  plan: PlanInfo | null
   packages: CreditPackage[]
   earliestExpiresAt: number | null
   checkin: 'unknown' | 'checked' | 'pending' | 'inactive'
+  activity: 'unknown' | 'active' | 'pending' | 'triggered'
   streakDays: number | null
   expiresAt: number | null
   refreshExpiresAt: number | null
   lastRefreshTime: number | null
   canRenew: boolean
+  travel: 'unknown' | 'idle' | 'traveling' | 'arrived' | 'done' | 'noBuddy'
+  travelLocationName: string | null
+  travelArriveAt: number | null
+  travelError: string | null
   error: string | null
 }
 
@@ -28,9 +34,10 @@ export type AccountSnapshot = {
 }
 
 export type AccountAction = {
-  action: 'refresh' | 'save' | 'import' | 'importBackups' | 'switch' | 'remove' | 'checkin' | 'renew'
+  action: 'refresh' | 'save' | 'import' | 'importBackups' | 'switch' | 'remove' | 'checkin' | 'activity' | 'renew' | 'travel'
   id?: string
   path?: string
+  locationId?: number
 }
 
 export type AccountMetaInput = {
@@ -40,11 +47,124 @@ export type AccountMetaInput = {
   note?: string
 }
 
+export type AccountInvite = {
+  inviteCode: string
+  inviteUrl: string
+  expiresAt: string | null
+}
+
+export type InviteRecord = {
+  userId: string
+  userName: string
+  email: string
+  registeredAt: string | null
+  activated: boolean
+  creditsTags: number[]
+  grantedCredits: number
+  rewardDisplay: string
+  note: string
+}
+
+export type InviteRecords = {
+  friends: InviteRecord[]
+  totalInvited: number
+  totalUsed: number
+  totalCredits: number
+}
+
+export type ActivityCalendarCell = {
+  date: string
+  score: number
+  hasNewBuddy: boolean
+}
+
+export type ActivityCalendarToday = {
+  date: string
+  active: boolean
+  score: number
+  statusText: string | null
+}
+
+export type ActivityCalendar = {
+  cells: ActivityCalendarCell[]
+  today: ActivityCalendarToday
+  range: { startDate: string; endDate: string; days: number } | null
+  updatedAt: string | null
+  streak: {
+    days: number
+    monthTotalDays: number
+    nextTier: string | null
+    nextTierRemaining: number
+    makeupDates: string[]
+  }
+  makeupCards: { balance: number; max: number }
+  launchDate: string | null
+  timezone: string | null
+}
+
+export type TravelLocation = {
+  id: number
+  code: string
+  name: string
+  description: string
+  durationHoursMin: number
+  durationHoursMax: number
+  rewardCreditMin: number
+  rewardCreditMax: number
+  rewardEnergyMin: number
+  rewardEnergyMax: number
+  expireAt: string | null
+  sort: number
+}
+
+export type TravelBuddy = {
+  instanceId: number
+  name: string
+  personality: string | null
+  rarity: string | null
+  soulDesc: string | null
+}
+
+export type TravelLetter = {
+  id: number | null
+  text: string
+  guideText: string | null
+}
+
+export type TravelStatus = {
+  state: 'unknown' | 'idle' | 'traveling' | 'arrived'
+  buddyId: number
+  recordId: number
+  location: { id: number; code: string; name: string } | null
+  departAt: number | null
+  arriveAt: number | null
+  serverNow: number | null
+  letter: TravelLetter | null
+  useDeeplink: string | null
+  dailyLimitReached: boolean
+  durationHours: number
+  rewardCredit: number
+  rewardType: 'credit' | 'energy' | null
+  rewardEnergy: number
+}
+
+export type TravelView = {
+  status: TravelStatus
+  locations: TravelLocation[]
+  buddy: TravelBuddy | null
+  autoTravel: boolean
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'accounts.list': { input: Record<string, never>; output: AccountSnapshot }
     'accounts.action': { input: AccountAction; output: AccountSnapshot }
     'accounts.updateMeta': { input: AccountMetaInput; output: AccountSnapshot }
+    'accounts.invite': { input: { id: string }; output: AccountInvite }
+    'accounts.inviteRecords': { input: { id: string }; output: InviteRecords }
+    'accounts.calendar': { input: { id: string }; output: ActivityCalendar }
+    'accounts.makeup': { input: { id: string; date: string }; output: { calendar: ActivityCalendar | null; message: string } }
+    'accounts.travel': { input: { id: string }; output: TravelView }
     'accounts.export': { input: { id: string }; output: { fileName: string; data: string } }
     'accounts.exportAll': { input: Record<string, never>; output: { fileName: string; data: string } }
     'accounts.importFile': { input: { data: string }; output: AccountSnapshot }

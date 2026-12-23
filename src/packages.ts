@@ -17,6 +17,114 @@ export interface CreditPackageSummary {
   earliestExpiresAt: number | null
 }
 
+export type PlanType =
+  | 'free'
+  | 'pro'
+  | 'pro_trial'
+  | 'advanced'
+  | 'flagship'
+  | 'buddyonevip'
+  | 'youth'
+  | 'ultimate'
+  | 'exclusive'
+  | 'other'
+
+export type PlanInfo = {
+  type: PlanType
+  label: string
+}
+
+const PLAN_TYPE_VALUES = new Set<PlanType>([
+  'free', 'pro', 'pro_trial', 'advanced', 'flagship',
+  'buddyonevip', 'youth', 'ultimate', 'exclusive', 'other'
+])
+
+const PLAN_LABELS: Record<PlanType, string> = {
+  free: '体验版',
+  pro: '标准版',
+  pro_trial: '标准试用版',
+  advanced: '高级版',
+  flagship: '旗舰版',
+  buddyonevip: 'Buddy One VIP',
+  youth: '青春版',
+  ultimate: '团队版',
+  exclusive: '专享版',
+  other: '付费套餐'
+}
+
+const PLAN_TYPE_BY_PACKAGE_CODE: Record<string, PlanType> = {
+  TCACA_code_001_PqouKr6QWV: 'free',
+  TCACA_code_002_AkiJS3ZHF5: 'pro',
+  TCACA_code_005_maRGyrHhw1: 'pro',
+  TCACA_code_003_FAnt7lcmRT: 'pro',
+  TCACA_code_023_4xbGhMrE6q: 'youth',
+  TCACA_code_026_BaESVICNoi: 'advanced',
+  TCACA_code_027_0FCGVA6vSa: 'flagship',
+  TCACA_code_043_6oIkxT7Z0S: 'buddyonevip',
+  TCACA_code_039_KRcQj7wUat: 'pro_trial',
+  TCACA_code_040_mi9rCYg46x: 'pro_trial',
+  TCACA_code_004_VJ2jTXhRnw: 'advanced',
+  TCACA_code_047_cOUsQt7bkX: 'flagship',
+  TCACA_code_048_McosO78aDm: 'flagship'
+}
+
+const PACKAGE_PLAN_PRIORITY: PlanType[] = [
+  'buddyonevip', 'flagship', 'advanced', 'youth', 'pro', 'pro_trial'
+]
+
+function planTypeFromName(name: string): PlanType | null {
+  const lower = name.trim().toLowerCase()
+  if (!lower) return null
+  if (lower.includes('buddy one') || lower.includes('buddyone') || lower.includes('vip')) return 'buddyonevip'
+  if ((lower.includes('试用') || lower.includes('trial')) &&
+    (lower.includes('标准') || lower.includes('pro') || lower.includes('standard'))) return 'pro_trial'
+  if (lower.includes('旗舰') || lower.includes('flagship') || lower.includes('ultra')) return 'flagship'
+  if (lower.includes('高级') || lower.includes('advanced') || lower.includes('pro+')) return 'advanced'
+  if (lower.includes('专享') || lower.includes('enterprise') || lower.includes('exclusive')) return 'exclusive'
+  if (lower.includes('团队') || lower.includes('team') || lower.includes('ultimate')) return 'ultimate'
+  if (lower.includes('青春') || lower.includes('youth')) return 'youth'
+  if (lower.includes('标准') || lower.includes('pro') || lower.includes('standard')) return 'pro'
+  if (lower.includes('体验') || lower === 'free') return 'free'
+  return null
+}
+
+function planTypeFromPackages(packages: CreditPackage[]): PlanType | null {
+  for (const type of PACKAGE_PLAN_PRIORITY) {
+    if (packages.some(pkg => PLAN_TYPE_BY_PACKAGE_CODE[pkg.code] === type)) return type
+  }
+  return null
+}
+
+export function resolvePlanInfo(
+  subscriptionPackageName: unknown,
+  subscriptionPackageCode: unknown,
+  packages: CreditPackage[] = [],
+  isPaidUser?: unknown
+): PlanInfo | null {
+  const name = typeof subscriptionPackageName === 'string' ? subscriptionPackageName.trim() : ''
+  const code = typeof subscriptionPackageCode === 'string' ? subscriptionPackageCode.trim() : ''
+  const type =
+    (code ? PLAN_TYPE_BY_PACKAGE_CODE[code] : undefined) ??
+    planTypeFromPackages(packages) ??
+    planTypeFromName(name)
+  if (type) return { type, label: name || PLAN_LABELS[type] }
+  if (isPaidUser === false) return { type: 'free', label: name || PLAN_LABELS.free }
+  if (isPaidUser === true) return { type: 'other', label: name || PLAN_LABELS.other }
+  return null
+}
+
+export function parsePlanInfo(raw: unknown): PlanInfo | null {
+  const source = asObject(raw)
+  if (!source) return null
+  const type = typeof source.type === 'string' && PLAN_TYPE_VALUES.has(source.type as PlanType)
+    ? source.type as PlanType
+    : null
+  const label = typeof source.label === 'string' && source.label.trim().length > 0
+    ? source.label.trim().slice(0, 40)
+    : null
+  return type && label ? { type, label } : null
+}
+
 export const PAID_PACKAGE_CODES = [
   'TCACA_code_002_AkiJS3ZHF5',
   'TCACA_code_005_maRGyrHhw1',

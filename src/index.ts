@@ -1,23 +1,33 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
-  AuthRejectedError, canRenewAuth, fetchCheckinStatus, fetchCreditBalance, renewAuth, shouldRenewAuth,
-  submitDailyCheckin, type ApiRequestOptions, type CheckinStatusResult, type FetchBalanceOptions,
-  type DailyCheckinResult, type FetchBalanceResult
+  AuthRejectedError, canRenewAuth, claimTravelReward, departTravel, fetchActivityCalendar, fetchActivityStatus,
+  fetchBuddyInfo, fetchCheckinStatus, fetchCreditBalance, fetchInviteInfo, fetchInviteRecords, fetchTravelConfig, fetchTravelStatus,
+  renewAuth, shouldRenewAuth, submitDailyCheckin, useActivityMakeupCard, type ActivityStatusResult,
+  type ApiRequestOptions, type CheckinStatusResult, type DailyCheckinResult, type FetchBalanceOptions,
+  type FetchBalanceResult, type TravelClaimResult, type TravelConfigResult
 } from './api.ts'
+import { triggerActivityChat } from './activity.ts'
 import { parseAuthSession, readCodeBuddyAuth, type AuthInfo, type ReadAuthOptions } from './auth.ts'
 import { AccountVault, accountKey, assertNotLoggedOut, CURRENT_ACCOUNT_KEY, isCliSessionPath, previousBackupPaths, replaceCurrentSession, type AccountMeta } from './accounts.ts'
 import { openAccountsPanel } from './open-panel.ts'
-import { parseStoredCreditPackages, summarizeCreditPackages, type CreditPackage } from './packages.ts'
-import type { AccountAction, AccountMetaInput, AccountSnapshot } from './protocol.ts'
+import { parseStoredCreditPackages, resolvePlanInfo, summarizeCreditPackages, type CreditPackage } from './packages.ts'
+import type {
+  AccountAction, AccountInvite, AccountMetaInput, AccountSnapshot, AccountView, ActivityCalendar,
+  InviteRecords, TravelBuddy, TravelLocation, TravelStatus, TravelView
+} from './protocol.ts'
 import {
   buildTooltip, CHECKIN_COMMAND_ID,
   DEFAULT_CONFIG, formatCredit, formatStatusText, getBeijingDateString, parseBalanceCache,
-  parseCheckinCache, parseConfig, REFRESH_COMMAND_ID, resolveTone,
+  parseActivityCache, parseCheckinCache, parseConfig, parseTravelCache, REFRESH_COMMAND_ID, resolveTone,
   STATUS_BAR_ITEM_ID, STORAGE_CACHE_KEY, STORAGE_CHECKIN_KEY,
-  type BalanceCache, type CheckinCache, type PluginConfig
+  type ActivityCache, type BalanceCache, type CheckinCache, type PluginConfig, type TravelCache
 } from './config.ts'
 
 const ERROR_COOLDOWN_MS = 10 * 60 * 1000
+const ACTIVITY_RECHECK_FIRST_MS = 60 * 1000
+const TRAVEL_ARRIVE_BUFFER_MS = 15 * 1000
+const TRAVEL_RECHECK_MS = 60 * 1000
+const TRAVEL_NO_BUDDY_COOLDOWN_MS = 10 * 60 * 1000
 const ACCOUNT_STATE_KEY = 'accountStates'
 const PACKAGE_DETAIL_REFRESH_MS = 30 * 60 * 1000
 
@@ -26,6 +36,17 @@ export interface RuntimeDeps {
   fetchBalance: (auth: AuthInfo, options?: FetchBalanceOptions) => Promise<FetchBalanceResult>
   fetchCheckinStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<CheckinStatusResult>
   submitDailyCheckin: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<DailyCheckinResult>
+  fetchActivityStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<ActivityStatusResult>
+  triggerActivityChat: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<void>
+  fetchActivityCalendar: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<ActivityCalendar>
+  useActivityMakeupCard: (auth: AuthInfo, targetDate: string, options?: ApiRequestOptions) => Promise<void>
+  fetchTravelStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<TravelStatus>
+  fetchBuddyInfo: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<TravelBuddy | null>
+  fetchTravelConfig: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<TravelConfigResult>
+  departTravel: (auth: AuthInfo, locationId: number, options?: ApiRequestOptions) => Promise<TravelStatus>
+  claimTravelReward: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<TravelClaimResult>
+  fetchInvite: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<AccountInvite>
+  fetchInviteRecords: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<InviteRecords>
   renewAuth: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<AuthInfo>
   replaceCurrentSession: (current: AuthInfo, next: AuthInfo) => Promise<void>
   previousBackupPaths: () => Promise<string[]>
@@ -43,6 +64,17 @@ const DEFAULT_RUNTIME_DEPS: RuntimeDeps = {
   fetchBalance: fetchCreditBalance,
   fetchCheckinStatus,
   submitDailyCheckin,
+  fetchActivityStatus,
+  triggerActivityChat,
+  fetchActivityCalendar,
+  useActivityMakeupCard,
+  fetchTravelStatus,
+  fetchBuddyInfo,
+  fetchTravelConfig,
+  departTravel,
+  claimTravelReward,
+  fetchInvite: fetchInviteInfo,
+  fetchInviteRecords,
   renewAuth,
   replaceCurrentSession,
   previousBackupPaths,
@@ -55,7 +87,7 @@ let runtimeDeps = { ...DEFAULT_RUNTIME_DEPS }
 let activeSession: { dispose: () => Promise<void> } | null = null
 
 export function setRuntimeDepsForTest(overrides: Partial<RuntimeDeps>): void {
-  runtimeDeps = { ...DEFAULT_RUNTIME_DEPS, ...overrides }
+  runtimeDeps = { ...runtimeDeps, ...overrides }
 }
 
 export function resetRuntimeDepsForTest(): void {
@@ -67,23 +99,76 @@ interface AccountState {
   saved: boolean
   balance: BalanceCache | null
   checkin: CheckinCache | null
+  activity: ActivityCache | null
+  travel: TravelCache | null
   packages: CreditPackage[]
   packagesUpdatedAt: number
   packagesError: string | null
   balanceError: string | null
   checkinError: string | null
+  activityError: string | null
+  travelError: string | null
   renewError: string | null
   nextCheckinAttempt: number
+  nextActivityAttempt: number
+  activityRecheckDelay: number
+  nextTravelAttempt: number
   nextRenewAttempt: number
   pendingRenewal?: AuthInfo
 }
 
 function emptyState(): AccountState {
   return {
-    auth: null, saved: false, balance: null, checkin: null,
+    auth: null, saved: false, balance: null, checkin: null, activity: null, travel: null,
     packages: [], packagesUpdatedAt: 0, packagesError: null,
-    balanceError: null, checkinError: null, renewError: null,
-    nextCheckinAttempt: 0, nextRenewAttempt: 0
+    balanceError: null, checkinError: null, activityError: null, travelError: null, renewError: null,
+    nextCheckinAttempt: 0, nextActivityAttempt: 0, activityRecheckDelay: 0, nextTravelAttempt: 0, nextRenewAttempt: 0
+  }
+}
+
+function travelPhaseOf(travel: TravelCache | null, today: string): AccountView['travel'] {
+  if (!travel) return 'unknown'
+  if (travel.state === 'traveling') return 'traveling'
+  if (travel.state === 'arrived') return 'arrived'
+  if (travel.doneDate === today) return 'done'
+  if (travel.noBuddy && travel.date === today) return 'noBuddy'
+  if (travel.state === 'idle' && travel.date === today) return 'idle'
+  return 'unknown'
+}
+
+function pickTravelLocation(locations: TravelLocation[], now: number): TravelLocation | null {
+  for (const location of locations) {
+    if (location.expireAt) {
+      const expires = Date.parse(location.expireAt)
+      if (Number.isFinite(expires) && expires <= now) continue
+    }
+    return location
+  }
+  return null
+}
+
+function makeTravelCache(
+  status: TravelStatus,
+  today: string,
+  now: number,
+  options: { previous?: TravelCache | null; doneDate?: string; noBuddy?: boolean } = {}
+): TravelCache {
+  const previous = options.previous ?? null
+  const locationId = status.location?.id ?? previous?.locationId
+  const locationName = status.location?.name ?? previous?.locationName
+  return {
+    date: today,
+    state: status.state,
+    dailyLimitReached: status.dailyLimitReached,
+    noBuddy: options.noBuddy ?? false,
+    ...(locationId !== undefined ? { locationId } : {}),
+    ...(locationName ? { locationName } : {}),
+    ...(status.departAt !== null ? { departAt: status.departAt } : {}),
+    ...(status.arriveAt !== null ? { arriveAt: status.arriveAt } : {}),
+    ...(options.doneDate ? { doneDate: options.doneDate } : {}),
+    ...(status.rewardCredit > 0 ? { rewardCredit: status.rewardCredit } : {}),
+    ...(status.rewardType ? { rewardType: status.rewardType } : {}),
+    updatedAt: now
   }
 }
 
@@ -134,6 +219,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         .map(([id, state]) => {
           const packages = summarizeCreditPackages(state.packages, deps.now())
           const meta = metas[id]
+          const travel = travelPhaseOf(state.travel, today)
           return {
             id,
             name: state.auth?.accountName ?? state.balance?.accountName ?? (id === CURRENT_ACCOUNT_KEY ? '当前账号' : id.split(':')[1].slice(0, 8)),
@@ -144,15 +230,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             saved: state.saved,
             balance: state.balance?.formatted ?? null,
             credits: state.balance?.credits ?? null,
+            plan: state.balance?.plan ?? resolvePlanInfo(undefined, undefined, state.packages),
             packages: packages.packages,
             earliestExpiresAt: packages.earliestExpiresAt,
             checkin: state.checkin?.date !== today ? 'unknown' : state.checkin.checkedIn ? 'checked' : state.checkin.active ? 'pending' : 'inactive',
+            activity: state.activity?.date !== today ? 'unknown' : state.activity.active ? 'active' : state.activity.triggered ? 'triggered' : 'pending',
             streakDays: state.checkin?.date === today ? state.checkin.streakDays ?? null : null,
             expiresAt: state.auth?.expiresAt ?? null,
             refreshExpiresAt: state.auth?.refreshExpiresAt ?? null,
             lastRefreshTime: state.auth?.lastRefreshTime ?? null,
             canRenew: state.saved && state.auth !== null && canRenewAuth(state.auth),
-            error: state.renewError ?? state.checkinError ?? state.balanceError ?? state.packagesError
+            travel,
+            travelLocationName: state.travel?.locationName ?? null,
+            travelArriveAt: state.travel?.arriveAt ?? null,
+            travelError: state.travelError,
+            error: state.renewError ?? state.checkinError ?? state.activityError ?? state.balanceError ?? state.packagesError
           }
         })
     }
@@ -166,9 +258,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const balanceText = current.balance?.formatted ?? '--'
     const accountName = metas[currentId]?.alias ?? current.auth?.accountName ?? current.balance?.accountName
     const tooltip = buildTooltip({
-      cache: current.balance, checkin: current.checkin, todayDate: today,
+      cache: current.balance, checkin: current.checkin, activity: current.activity, todayDate: today,
       lastError: liveError ?? current.balanceError ?? current.renewError ?? current.packagesError,
-      lastCheckinError: current.checkinError, refreshing: busy, config
+      lastCheckinError: current.checkinError, lastActivityError: current.activityError, refreshing: busy, config
     })
     try {
       await orca.host.call('statusBar.update', {
@@ -191,6 +283,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         [id, {
           balance: state.balance ? { ...state.balance } : null,
           checkin: state.checkin ? { ...state.checkin } : null,
+          activity: state.activity ? { ...state.activity } : null,
+          travel: state.travel ? { ...state.travel } : null,
           packages: state.packages.map(pkg => ({ ...pkg })),
           packagesUpdatedAt: state.packagesUpdatedAt
         }]
@@ -306,8 +400,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     try {
       const includePackages = forcePackages || state.packagesUpdatedAt === 0 || deps.now() - state.packagesUpdatedAt >= PACKAGE_DETAIL_REFRESH_MS
       const balance = await deps.fetchBalance(state.auth, { ...requestOptions, includePackages })
+      const plan = balance.plan ?? state.balance?.plan ?? resolvePlanInfo(undefined, undefined, state.packages)
       state.balance = {
         credits: balance.credits, formatted: balance.formatted, updatedAt: deps.now(),
+        ...(plan ? { plan } : {}),
         ...(state.auth.accountName ? { accountName: state.auth.accountName } : {})
       }
       if (balance.packages && (!balance.packagesError || balance.packages.length > 0)) {
@@ -375,6 +471,230 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  const activityAccount = async (state: AccountState, manual: boolean): Promise<string> => {
+    const auth = state.auth
+    if (!auth) return '账号凭证不可用'
+    const today = getBeijingDateString(deps.now())
+    const cached = state.activity?.date === today ? state.activity : null
+    if (!manual) {
+      if (state.nextActivityAttempt > deps.now()) return '今日活跃状态已更新'
+      if (cached?.active) return '今日已活跃'
+    }
+    try {
+      const status = await deps.fetchActivityStatus(auth, requestOptions)
+      if (status.active) {
+        state.activity = {
+          date: today, active: true, triggered: cached?.triggered ?? false,
+          ...(status.score > 0 ? { score: status.score } : {}),
+          updatedAt: deps.now()
+        }
+        state.activityError = null
+        state.nextActivityAttempt = 0
+        state.activityRecheckDelay = 0
+        return '今日已活跃'
+      }
+      if (!manual && !config.autoActivity) {
+        state.activity = {
+          date: today, active: false, triggered: cached?.triggered ?? false,
+          ...(status.score > 0 ? { score: status.score } : {}),
+          updatedAt: deps.now()
+        }
+        state.activityError = null
+        state.nextActivityAttempt = 0
+        state.activityRecheckDelay = 0
+        return '今日未活跃'
+      }
+      if (!manual && cached?.triggered) {
+        const previousDelay = state.activityRecheckDelay > 0 ? state.activityRecheckDelay : ACTIVITY_RECHECK_FIRST_MS
+        state.activityRecheckDelay = Math.min(previousDelay * 2, ERROR_COOLDOWN_MS)
+        state.activity = {
+          date: today, active: false, triggered: true,
+          ...(cached.score !== undefined ? { score: cached.score } : {}),
+          updatedAt: deps.now()
+        }
+        state.activityError = null
+        state.nextActivityAttempt = deps.now() + state.activityRecheckDelay
+        return '今日已发送活跃对话，等待状态更新'
+      }
+      if (disposed) return '今日未活跃'
+      await deps.triggerActivityChat(auth, requestOptions)
+      let confirmed = status
+      try {
+        confirmed = await deps.fetchActivityStatus(auth, requestOptions)
+      } catch (error) {
+        state.activity = {
+          date: today, active: false, triggered: true,
+          ...(status.score > 0 ? { score: status.score } : {}),
+          updatedAt: deps.now()
+        }
+        state.activityError = null
+        state.activityRecheckDelay = ACTIVITY_RECHECK_FIRST_MS
+        state.nextActivityAttempt = deps.now() + state.activityRecheckDelay
+        orca.log(`活跃状态确认失败，稍后重试: ${safeError(error, auth)}`)
+        return '已触发活跃对话，等待状态更新'
+      }
+      state.activity = {
+        date: today, active: confirmed.active, triggered: true,
+        ...(confirmed.score > 0 ? { score: confirmed.score } : {}),
+        updatedAt: deps.now()
+      }
+      state.activityError = null
+      state.activityRecheckDelay = confirmed.active ? 0 : ACTIVITY_RECHECK_FIRST_MS
+      state.nextActivityAttempt = confirmed.active ? 0 : deps.now() + state.activityRecheckDelay
+      return confirmed.active ? '今日活跃已点亮' : '已触发活跃对话，等待状态更新'
+    } catch (error) {
+      state.activityError = safeError(error, auth)
+      state.nextActivityAttempt = deps.now() + ERROR_COOLDOWN_MS
+      state.activityRecheckDelay = 0
+      return `刷活跃失败: ${state.activityError}`
+    }
+  }
+
+  const travelAccount = async (state: AccountState, manual: boolean, locationId?: number): Promise<string> => {
+    const auth = state.auth
+    if (!auth) return '账号凭证不可用'
+    const now = deps.now()
+    const today = getBeijingDateString(now)
+    const cached = state.travel
+    if (!manual) {
+      if (!config.autoTravel) return '自动旅行已关闭'
+      if (cached?.doneDate === today) return '今日已完成旅行'
+      if (state.nextTravelAttempt > now) {
+        return cached?.state === 'traveling' ? 'Buddy 正在旅行中' : '今日旅行状态已更新'
+      }
+    }
+    try {
+      const status = await deps.fetchTravelStatus(auth, requestOptions)
+      if (status.state === 'arrived') {
+        if (disposed) return '插件已停用'
+        state.travel = makeTravelCache(status, today, now, { previous: cached })
+        const claim = await deps.claimTravelReward(auth, requestOptions)
+        let nextStatus = claim.status && claim.status.state !== 'unknown' && claim.status.state !== 'arrived'
+          ? claim.status
+          : null
+        if (!nextStatus) {
+          try {
+            nextStatus = await deps.fetchTravelStatus(auth, requestOptions)
+          } catch (error) {
+            orca.log(`领取旅行奖励后刷新状态失败: ${safeError(error, auth)}`)
+          }
+        }
+        state.travel = nextStatus
+          ? makeTravelCache(nextStatus, today, now, { previous: cached, doneDate: today })
+          : {
+              date: today, state: 'idle', dailyLimitReached: true, noBuddy: false, doneDate: today,
+              ...(cached?.locationId !== undefined ? { locationId: cached.locationId } : {}),
+              ...(cached?.locationName ? { locationName: cached.locationName } : {}),
+              updatedAt: now
+            }
+        state.travelError = null
+        state.nextTravelAttempt = 0
+        if (!disposed) await refreshBalance(state, true)
+        const where = cached?.locationName ?? nextStatus?.location?.name
+        const rewardDetail = claim.rewardAmount > 0
+          ? `：+${formatCredit(claim.rewardAmount)} ${claim.rewardType === 'energy' ? '能量' : '积分'}`
+          : ''
+        return `已领取猫猫旅行奖励${where ? `（${where}）` : ''}${rewardDetail}`
+      }
+      if (status.state === 'traveling') {
+        state.travel = makeTravelCache(status, today, now, { previous: cached })
+        state.travelError = null
+        state.nextTravelAttempt = status.arriveAt !== null && status.arriveAt > now
+          ? status.arriveAt + TRAVEL_ARRIVE_BUFFER_MS
+          : now + TRAVEL_RECHECK_MS
+        const where = status.location?.name ?? cached?.locationName
+        return `Buddy 正在${where ? `「${where}」` : ''}旅行中`
+      }
+      if (status.state === 'idle') {
+        if (status.dailyLimitReached) {
+          state.travel = makeTravelCache(status, today, now, { previous: cached, doneDate: today })
+          state.travelError = null
+          state.nextTravelAttempt = 0
+          return '今日已旅行过'
+        }
+        const buddy = await deps.fetchBuddyInfo(auth, requestOptions)
+        if (!buddy) {
+          state.travel = makeTravelCache(status, today, now, { previous: cached, noBuddy: true })
+          state.travelError = null
+          state.nextTravelAttempt = now + TRAVEL_NO_BUDDY_COOLDOWN_MS
+          return '还没有领养 Buddy，无法自动旅行'
+        }
+        let chosenId = locationId && locationId > 0 ? Math.round(locationId) : 0
+        let chosenName: string | null = null
+        if (!chosenId) {
+          try {
+            const travelConfig = await deps.fetchTravelConfig(auth, requestOptions)
+            const chosen = pickTravelLocation(travelConfig.locations, now)
+            if (chosen) {
+              chosenId = chosen.id
+              chosenName = chosen.name
+            }
+          } catch (error) {
+            orca.log(`读取旅行地点失败: ${safeError(error, auth)}`)
+          }
+          if (!chosenId) chosenId = 1
+        }
+        if (disposed) return '插件已停用'
+        const departed = await deps.departTravel(auth, chosenId, requestOptions)
+        const nextStatus: TravelStatus = departed.state === 'unknown'
+          ? {
+              ...departed,
+              state: 'traveling',
+              location: departed.location ?? { id: chosenId, code: '', name: chosenName ?? `地点 #${chosenId}` }
+            }
+          : departed
+        state.travel = makeTravelCache(nextStatus, today, now, { previous: cached })
+        state.travelError = null
+        const where = nextStatus.location?.name ?? chosenName
+        state.nextTravelAttempt = nextStatus.arriveAt !== null && nextStatus.arriveAt > now
+          ? nextStatus.arriveAt + TRAVEL_ARRIVE_BUFFER_MS
+          : now + TRAVEL_RECHECK_MS
+        return `已派出 Buddy 前往${where ? `「${where}」` : '旅行'}，到达后会自动领取奖励`
+      }
+      state.travel = makeTravelCache(status, today, now, { previous: cached })
+      state.travelError = null
+      state.nextTravelAttempt = now + TRAVEL_RECHECK_MS
+      return '旅行状态未知，稍后再试'
+    } catch (error) {
+      const text = safeError(error, auth)
+      if (text.includes('已经在旅行中')) {
+        state.travelError = null
+        state.nextTravelAttempt = now + TRAVEL_RECHECK_MS
+        return 'Buddy 正在旅行中'
+      }
+      if (text.includes('还未到达') || text.includes('没有可领取的旅行奖励')) {
+        state.travelError = null
+        state.nextTravelAttempt = now + TRAVEL_RECHECK_MS
+        return text
+      }
+      if (text.includes('今日已旅行过')) {
+        state.travel = {
+          date: today, state: 'idle', dailyLimitReached: true, noBuddy: false, doneDate: today,
+          ...(cached?.locationId !== undefined ? { locationId: cached.locationId } : {}),
+          ...(cached?.locationName ? { locationName: cached.locationName } : {}),
+          updatedAt: now
+        }
+        state.travelError = null
+        state.nextTravelAttempt = 0
+        return text
+      }
+      if (text.includes('没有领养 Buddy')) {
+        state.travel = {
+          date: today, state: 'idle', dailyLimitReached: false, noBuddy: true,
+          ...(cached?.locationId !== undefined ? { locationId: cached.locationId } : {}),
+          ...(cached?.locationName ? { locationName: cached.locationName } : {}),
+          updatedAt: now
+        }
+        state.travelError = null
+        state.nextTravelAttempt = now + TRAVEL_NO_BUDDY_COOLDOWN_MS
+        return text
+      }
+      state.travelError = text
+      state.nextTravelAttempt = now + ERROR_COOLDOWN_MS
+      return `猫猫旅行失败: ${text}`
+    }
+  }
+
   const cycle = async (forcePackages = false) => {
     await scanAccounts()
     for (const [id, state] of states) {
@@ -388,6 +708,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await refreshBalance(state, true)
       }
       await checkinAccount(state, false)
+      await activityAccount(state, false)
+      await travelAccount(state, false)
     }
     const current = stateFor(currentId)
     return liveError || current.balanceError
@@ -398,7 +720,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const schedule = () => {
     if (timer !== null) clearTimeout(timer)
     if (disposed || !deps.schedulePoll) return
-    timer = setTimeout(() => { timer = null; void runPoll() }, config.refreshIntervalSeconds * 1000)
+    const now = deps.now()
+    let delayMs = config.refreshIntervalSeconds * 1000
+    for (const state of states.values()) {
+      if (!state.auth) continue
+      const pending = state.nextTravelAttempt
+      if (pending > now && pending - now < delayMs) delayMs = pending - now
+    }
+    timer = setTimeout(() => { timer = null; void runPoll() }, Math.max(1000, delayMs))
     if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
       ;(timer as { unref?: () => void }).unref?.()
     }
@@ -493,6 +822,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         case 'checkin':
           message = await checkinAccount(state, true)
           break
+        case 'activity':
+          message = await activityAccount(state, true)
+          break
+        case 'travel':
+          message = await travelAccount(state, true, input.locationId)
+          break
         case 'renew':
           if (!state.saved || !state.auth) throw new Error('请先保存账号')
           await refreshCredentials(id, state, true)
@@ -502,7 +837,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           throw new Error('未知账号操作')
       }
     }
-    if (input.action === 'remove' || input.action === 'checkin' || input.action === 'renew') {
+    if (input.action === 'remove' || input.action === 'checkin' || input.action === 'activity' ||
+      input.action === 'renew' || input.action === 'travel') {
       await scanAccounts()
     } else {
       await cycle()
@@ -519,6 +855,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const state = stateFor(id)
         state.balance = parseBalanceCache(raw.balance)
         state.checkin = parseCheckinCache(raw.checkin)
+        state.activity = parseActivityCache(raw.activity)
+        state.travel = parseTravelCache(raw.travel)
         state.packages = parseStoredCreditPackages(raw.packages)
         state.packagesUpdatedAt = typeof raw.packagesUpdatedAt === 'number' && Number.isFinite(raw.packagesUpdatedAt)
           ? raw.packagesUpdatedAt
@@ -631,6 +969,102 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await publish()
       }
       return snapshot()
+    }),
+    orca.panels.handle('accounts.invite', async input => {
+      if (!input || typeof input.id !== 'string') throw new Error('请选择账号')
+      const state = states.get(input.id)
+      if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+      try {
+        return await deps.fetchInvite(state.auth, requestOptions)
+      } catch (error) {
+        throw new Error(safeError(error, state.auth))
+      }
+    }),
+    orca.panels.handle('accounts.inviteRecords', async input => {
+      if (!input || typeof input.id !== 'string') throw new Error('请选择账号')
+      const state = states.get(input.id)
+      if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+      try {
+        return await deps.fetchInviteRecords(state.auth, requestOptions)
+      } catch (error) {
+        throw new Error(safeError(error, state.auth))
+      }
+    }),
+    orca.panels.handle('accounts.calendar', async input => {
+      if (!input || typeof input.id !== 'string') throw new Error('请选择账号')
+      const state = states.get(input.id)
+      if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+      try {
+        return await deps.fetchActivityCalendar(state.auth, requestOptions)
+      } catch (error) {
+        throw new Error(safeError(error, state.auth))
+      }
+    }),
+    orca.panels.handle('accounts.makeup', async input => {
+      if (!input || typeof input.id !== 'string' || typeof input.date !== 'string') {
+        throw new Error('补签参数无效')
+      }
+      const date = input.date.trim()
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('补签日期格式无效')
+      try {
+        return await enqueue(async () => {
+          await scanAccounts()
+          const state = states.get(input.id)
+          if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+          await deps.useActivityMakeupCard(state.auth, date, requestOptions)
+          let calendar: ActivityCalendar | null = null
+          try {
+            calendar = await deps.fetchActivityCalendar(state.auth, requestOptions)
+          } catch (error) {
+            orca.log(`补签后刷新活跃日历失败: ${safeError(error, state.auth)}`)
+          }
+          if (calendar) {
+            const today = getBeijingDateString(deps.now())
+            state.activity = {
+              date: today,
+              active: calendar.today.active,
+              triggered: state.activity?.date === today ? state.activity.triggered : false,
+              ...(calendar.today.score > 0 ? { score: calendar.today.score } : {}),
+              updatedAt: deps.now()
+            }
+            state.activityError = null
+            state.nextActivityAttempt = 0
+            state.activityRecheckDelay = 0
+          }
+          const resultMessage = calendar ? `已补签 ${date}` : `已补签 ${date}，但刷新日历失败`
+          message = resultMessage
+          return { calendar, message: resultMessage }
+        })
+      } catch (error) {
+        throw new Error(safeError(error, states.get(input.id)?.auth))
+      }
+    }),
+    orca.panels.handle('accounts.travel', async input => {
+      if (!input || typeof input.id !== 'string') throw new Error('请选择账号')
+      const state = states.get(input.id)
+      if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+      try {
+        const [status, travelConfig, buddy] = await Promise.all([
+          deps.fetchTravelStatus(state.auth, requestOptions),
+          deps.fetchTravelConfig(state.auth, requestOptions).catch(error => {
+            orca.log(`读取旅行地点失败: ${safeError(error, state.auth)}`)
+            return { locations: [] } as TravelConfigResult
+          }),
+          deps.fetchBuddyInfo(state.auth, requestOptions).catch(error => {
+            orca.log(`读取 Buddy 信息失败: ${safeError(error, state.auth)}`)
+            return null
+          })
+        ])
+        const view: TravelView = {
+          status,
+          locations: travelConfig.locations,
+          buddy,
+          autoTravel: config.autoTravel
+        }
+        return view
+      } catch (error) {
+        throw new Error(safeError(error, state.auth))
+      }
     }),
     orca.panels.handle('accounts.action', async input => {
       try {

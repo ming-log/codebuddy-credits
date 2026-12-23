@@ -1,28 +1,45 @@
-import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, beforeEach, describe, mockHost, mountWorker, test } from 'orca/testing'
+import type { execFile as ExecFileFn } from 'node:child_process'
 import {
   AuthRejectedError,
   buildUserAgent,
+  claimTravelReward,
+  departTravel,
+  fetchActivityCalendar,
+  fetchActivityStatus,
+  fetchBuddyInfo,
   fetchCheckinStatus,
   fetchCreditBalance,
+  fetchInviteInfo,
+  fetchInviteRecords,
+  fetchTravelConfig,
+  fetchTravelStatus,
+  INVITE_LINK_BASE_URL,
   renewAuth,
   shouldRenewAuth,
-  submitDailyCheckin
+  submitDailyCheckin,
+  useActivityMakeupCard
 } from './api.ts'
+import { ACTIVITY_CHAT_MODEL, ACTIVITY_CHAT_PROMPT, triggerActivityChat } from './activity.ts'
 import { expandHome, getCandidateAuthPaths, parseAuthSession, readCodeBuddyAuth, sanitizeDomain } from './auth.ts'
 import { ACCOUNT_IDS_KEY, ACCOUNT_META_KEY } from './accounts.ts'
 import type { AuthInfo } from './auth.ts'
-import { parseCreditPackageResponse, summarizeCreditPackages } from './packages.ts'
+import { parseCreditPackageResponse, parsePlanInfo, resolvePlanInfo, summarizeCreditPackages, type CreditPackage } from './packages.ts'
 import {
   buildTooltip,
   formatCredit,
   formatStatusText,
   getBeijingDateString,
+  parseActivityCache,
+  parseBalanceCache,
   parseConfig,
+  parseTravelCache,
   resolveTone,
   STATUS_BAR_ITEM_ID,
   STORAGE_CACHE_KEY,
   STORAGE_CHECKIN_KEY
 } from './config.ts'
+import type { TravelBuddy, TravelLocation, TravelStatus } from './protocol.ts'
 import * as workerModule from './index.ts'
 
 const MOCK_NOW_MS = Date.UTC(2026, 11, 18, 3, 0, 0) // 2026-12-18 11:00:00 Beijing
@@ -45,6 +62,80 @@ const CHECKED_IN_STATUS = {
   cumulativeDays: 5,
   themeName: 'Buddy加油站'
 }
+
+const ACTIVE_ACTIVITY_STATUS = {
+  date: MOCK_TODAY,
+  active: true,
+  score: 2,
+  statusText: '今日已活跃，继续点亮成长热力墙'
+}
+
+const SAMPLE_ACTIVITY_CALENDAR = {
+  cells: [
+    { date: '2026-12-16', score: 0, hasNewBuddy: false },
+    { date: '2026-12-17', score: 32, hasNewBuddy: true },
+    { date: '2026-12-18', score: 2, hasNewBuddy: false }
+  ],
+  today: { date: MOCK_TODAY, active: true, score: 2, statusText: '今日已活跃' },
+  range: { startDate: '2025-12-19', endDate: MOCK_TODAY, days: 365 },
+  updatedAt: '2026-12-18T02:00:00+08:00',
+  streak: { days: 2, monthTotalDays: 5, nextTier: '7d', nextTierRemaining: 5, makeupDates: [] as string[] },
+  makeupCards: { balance: 1, max: 4 },
+  launchDate: '2026-06-17',
+  timezone: 'Asia/Shanghai'
+}
+
+const IDLE_TRAVEL_STATUS: TravelStatus = {
+  state: 'idle',
+  buddyId: 0,
+  recordId: 0,
+  location: null,
+  departAt: null,
+  arriveAt: null,
+  serverNow: MOCK_NOW_MS,
+  letter: null,
+  useDeeplink: null,
+  dailyLimitReached: true,
+  durationHours: 0,
+  rewardCredit: 0,
+  rewardType: null,
+  rewardEnergy: 0
+}
+
+const SAMPLE_BUDDY: TravelBuddy = {
+  instanceId: 51473929,
+  name: '星际喵',
+  personality: '愿景探索者',
+  rarity: 'SR',
+  soulDesc: '勇于探索未知领域'
+}
+
+const SAMPLE_TRAVEL_LOCATIONS: TravelLocation[] = [
+  {
+    id: 11, code: 'zhichang_pengyou_v2', name: '职场的朋友演播厅', description: '跨年演讲现场',
+    durationHoursMin: 1, durationHoursMax: 4, rewardCreditMin: 5, rewardCreditMax: 10,
+    rewardEnergyMin: 0, rewardEnergyMax: 0, expireAt: null, sort: 0
+  },
+  {
+    id: 1, code: 'coffee', name: '咖啡馆', description: '阳光和手冲咖啡',
+    durationHoursMin: 1, durationHoursMax: 4, rewardCreditMin: 5, rewardCreditMax: 10,
+    rewardEnergyMin: 0, rewardEnergyMax: 0, expireAt: null, sort: 1
+  }
+]
+
+beforeEach(() => {
+  workerModule.setRuntimeDepsForTest({
+    fetchActivityStatus: async () => ACTIVE_ACTIVITY_STATUS,
+    triggerActivityChat: async () => {},
+    fetchActivityCalendar: async () => SAMPLE_ACTIVITY_CALENDAR,
+    useActivityMakeupCard: async () => {},
+    fetchTravelStatus: async () => IDLE_TRAVEL_STATUS,
+    fetchBuddyInfo: async () => null,
+    fetchTravelConfig: async () => ({ locations: [] }),
+    departTravel: async () => { throw new Error('unexpected departTravel') },
+    claimTravelReward: async () => { throw new Error('unexpected claimTravelReward') }
+  })
+})
 
 afterEach(() => {
   workerModule.resetRuntimeDepsForTest()
@@ -178,6 +269,76 @@ describe('multi-account management and renewal', () => {
     await worker.deactivate()
   })
 
+  test('returns a saved account invite link through the panel bridge', async () => {
+    const saved = sampleAccount('invite-user', MOCK_NOW_MS)
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [saved.accountId!] },
+      secrets: { [`account:${saved.accountId}`]: JSON.stringify(saved.session) },
+      settings: { autoCheckin: false, autoRenew: false }
+    })
+    const requestedFor: string[] = []
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => saved,
+      fetchBalance: async () => ({ credits: 10, formatted: '10' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchInvite: async auth => {
+        requestedFor.push(auth.accountId!)
+        return { inviteCode: 'code-1', inviteUrl: 'https://www.workbuddy.cn/events/invite?inviteCode=code-1', expiresAt: null }
+      }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const invite = await worker.request('accounts.invite', { id: saved.accountId! })
+    assert.equal(invite.inviteCode, 'code-1')
+    assert.equal(invite.inviteUrl, 'https://www.workbuddy.cn/events/invite?inviteCode=code-1')
+    assert.deepEqual(requestedFor, [saved.accountId])
+    await assert.rejects(
+      worker.request('accounts.invite', { id: 'www.codebuddy.cn:missing' }),
+      /账号凭证不可用/
+    )
+    await worker.deactivate()
+  })
+
+  test('returns invite records through the panel bridge', async () => {
+    const saved = sampleAccount('records-user', MOCK_NOW_MS)
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [saved.accountId!] },
+      secrets: { [`account:${saved.accountId}`]: JSON.stringify(saved.session) },
+      settings: { autoCheckin: false, autoRenew: false }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => saved,
+      fetchBalance: async () => ({ credits: 10, formatted: '10' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchInviteRecords: async () => ({
+        friends: [{
+          userId: 'u1', userName: '好友', email: 'friend@example.com',
+          registeredAt: '2026-12-20T10:30:00+08:00', activated: true, creditsTags: [5],
+          grantedCredits: 5, rewardDisplay: '+5', note: ''
+        }],
+        totalInvited: 1,
+        totalUsed: 1,
+        totalCredits: 5
+      })
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const records = await worker.request('accounts.inviteRecords', { id: saved.accountId! })
+    assert.equal(records.totalInvited, 1)
+    assert.equal(records.totalUsed, 1)
+    assert.equal(records.totalCredits, 5)
+    assert.equal(records.friends[0].userName, '好友')
+    await assert.rejects(
+      worker.request('accounts.inviteRecords', { id: 'www.codebuddy.cn:missing' }),
+      /账号凭证不可用/
+    )
+    await worker.deactivate()
+  })
+
   test('automatically imports account backups from the profiles folder on plugin startup', async () => {
     const current = sampleAccount('active-user', MOCK_NOW_MS)
     const first = sampleAccount('backup-one', MOCK_NOW_MS)
@@ -295,7 +456,7 @@ describe('multi-account management and renewal', () => {
       schedulePoll: false,
       now: () => MOCK_NOW_MS,
       readAuth: async () => account,
-      fetchBalance: async () => ({ credits: 150, formatted: '150', packages }),
+      fetchBalance: async () => ({ credits: 150, formatted: '150', plan: { type: 'advanced', label: '高级版' }, packages }),
       fetchCheckinStatus: async () => CHECKED_IN_STATUS
     })
     const worker = await mountWorker(workerModule, { host })
@@ -303,6 +464,7 @@ describe('multi-account management and renewal', () => {
     const snapshot = await worker.request('accounts.list', {})
     const view = snapshot.accounts.find(item => item.id === account.accountId)
     assert.equal(view?.credits, 150)
+    assert.deepEqual(view?.plan, { type: 'advanced', label: '高级版' })
     assert.equal(view?.packages.length, 2)
     assert.equal(view?.earliestExpiresAt, MOCK_NOW_MS + 2 * 86400000)
     await worker.deactivate()
@@ -317,6 +479,69 @@ describe('config helpers', () => {
     assert.equal(formatCredit(0), '0')
     assert.equal(formatCredit(-0), '0')
     assert.equal(formatCredit(12.345), '12.35')
+  })
+
+  test('parses cached account plan information', () => {
+    const parsed = parseBalanceCache({
+      credits: 100,
+      formatted: '100',
+      updatedAt: MOCK_NOW_MS,
+      plan: { type: 'advanced', label: '高级版' }
+    })
+    assert.deepEqual(parsed?.plan, { type: 'advanced', label: '高级版' })
+    assert.equal(parseBalanceCache({
+      credits: 100,
+      formatted: '100',
+      updatedAt: MOCK_NOW_MS,
+      plan: { type: 'not-a-plan', label: 'x' }
+    })?.plan, undefined)
+  })
+
+  test('parses cached activity state safely', () => {
+    const parsed = parseActivityCache({
+      date: MOCK_TODAY,
+      active: false,
+      triggered: true,
+      score: 0,
+      updatedAt: MOCK_NOW_MS
+    })
+    assert.deepEqual(parsed, {
+      date: MOCK_TODAY,
+      active: false,
+      triggered: true,
+      score: 0,
+      updatedAt: MOCK_NOW_MS
+    })
+    assert.equal(parseActivityCache({ date: 'bad', active: true, triggered: false, updatedAt: 1 }), null)
+    assert.equal(parseActivityCache(null), null)
+  })
+
+  test('parses cached buddy travel state safely', () => {
+    const parsed = parseTravelCache({
+      date: MOCK_TODAY,
+      state: 'traveling',
+      dailyLimitReached: true,
+      noBuddy: false,
+      locationId: 1,
+      locationName: '咖啡馆',
+      departAt: MOCK_NOW_MS,
+      arriveAt: MOCK_NOW_MS + 3600000,
+      updatedAt: MOCK_NOW_MS
+    })
+    assert.deepEqual(parsed, {
+      date: MOCK_TODAY,
+      state: 'traveling',
+      dailyLimitReached: true,
+      noBuddy: false,
+      locationId: 1,
+      locationName: '咖啡馆',
+      departAt: MOCK_NOW_MS,
+      arriveAt: MOCK_NOW_MS + 3600000,
+      updatedAt: MOCK_NOW_MS
+    })
+    assert.equal(parseTravelCache({ date: 'bad', state: 'idle', dailyLimitReached: false, noBuddy: false, updatedAt: 1 }), null)
+    assert.equal(parseTravelCache({ date: MOCK_TODAY, state: 'weird', dailyLimitReached: false, noBuddy: false, updatedAt: 1 }), null)
+    assert.equal(parseTravelCache(null), null)
   })
 
   test('resolves warning and danger tones with threshold disabling', () => {
@@ -344,6 +569,8 @@ describe('config helpers', () => {
     assert.equal(defaults.labelPrefix, 'CBC:')
     assert.equal(parseConfig({ labelPrefix: 'CB:' }).labelPrefix, 'CBC:')
     assert.equal(defaults.autoCheckin, true)
+    assert.equal(defaults.autoActivity, true)
+    assert.equal(defaults.autoTravel, true)
     assert.equal(defaults.notifyOnCheckin, true)
     assert.equal(defaults.authFilePath, '')
 
@@ -353,6 +580,8 @@ describe('config helpers', () => {
       dangerThreshold: 50,
       labelPrefix: '',
       autoCheckin: false,
+      autoActivity: false,
+      autoTravel: false,
       notifyOnCheckin: false,
       authFilePath: '  ~/custom.info  '
     })
@@ -361,6 +590,8 @@ describe('config helpers', () => {
     assert.equal(custom.dangerThreshold, 50)
     assert.equal(custom.labelPrefix, '')
     assert.equal(custom.autoCheckin, false)
+    assert.equal(custom.autoActivity, false)
+    assert.equal(custom.autoTravel, false)
     assert.equal(custom.notifyOnCheckin, false)
     assert.equal(custom.authFilePath, '~/custom.info')
   })
@@ -392,6 +623,13 @@ describe('config helpers', () => {
         streakDays: 3,
         updatedAt: MOCK_NOW_MS
       },
+      activity: {
+        date: MOCK_TODAY,
+        active: true,
+        triggered: true,
+        score: 2,
+        updatedAt: MOCK_NOW_MS
+      },
       todayDate: MOCK_TODAY,
       lastError: '网络超时',
       refreshing: false,
@@ -400,6 +638,7 @@ describe('config helpers', () => {
     assert.ok(tooltip.includes('CodeBuddy 积分余额: 15'))
     assert.ok(tooltip.includes('账号: ming'))
     assert.ok(tooltip.includes('今日签到: 已签 (+100 积分 · 连签 3 天)'))
+    assert.ok(tooltip.includes('今日活跃: 已点亮'))
     assert.ok(tooltip.includes('危险阈值'))
     assert.ok(tooltip.includes('最近刷新失败: 网络超时'))
   })
@@ -562,6 +801,36 @@ describe('billing & checkin API client', () => {
     assert.equal(capturedHeaders['User-Agent'], buildUserAgent('win32'))
     assert.equal(result.credits, 2077.83)
     assert.equal(result.formatted, '2077.83')
+  })
+
+  test('parses account plan labels and types from summary fields and package codes', () => {
+    const pkg = (code: string): CreditPackage => ({
+      code, name: code, kind: 'paid', remaining: 1, used: 0, total: 1,
+      expiresAt: null, cycleEndsAt: null, unlimited: false
+    })
+    assert.deepEqual(resolvePlanInfo('体验版', '', [], false), { type: 'free', label: '体验版' })
+    assert.deepEqual(resolvePlanInfo('标准版', '', []), { type: 'pro', label: '标准版' })
+    assert.deepEqual(resolvePlanInfo('高级版', '', []), { type: 'advanced', label: '高级版' })
+    assert.deepEqual(resolvePlanInfo('Buddy One VIP', '', []), { type: 'buddyonevip', label: 'Buddy One VIP' })
+    assert.deepEqual(resolvePlanInfo('', 'TCACA_code_026_BaESVICNoi', []), { type: 'advanced', label: '高级版' })
+    assert.deepEqual(resolvePlanInfo('', '', [pkg('TCACA_code_005_maRGyrHhw1')]), { type: 'pro', label: '标准版' })
+    assert.equal(resolvePlanInfo('', '', [], undefined), null)
+    assert.deepEqual(parsePlanInfo({ type: 'pro', label: '标准版' }), { type: 'pro', label: '标准版' })
+    assert.equal(parsePlanInfo({ type: 'unknown-type', label: 'x' }), null)
+  })
+
+  test('returns the account plan from the billing summary', async () => {
+    const result = await fetchCreditBalance(
+      { accessToken: 'tok_plan', domain: 'www.codebuddy.cn', expiresAt: null },
+      {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({
+            code: 0,
+            data: { TotalCredits: '1463.07', SubscriptionPackageName: '高级版', SubscriptionPackageCode: '', IsPaidUser: true }
+          }), { status: 200 })) as typeof fetch
+      }
+    )
+    assert.deepEqual(result.plan, { type: 'advanced', label: '高级版' })
   })
 
   test('parses paid and free credit packages with cycle remaining and expiry', async () => {
@@ -729,6 +998,516 @@ describe('billing & checkin API client', () => {
     })
     assert.equal(alreadyResult.status, 'already_checked_in')
     assert.equal(alreadyResult.message, '今天已签到，请明天再来')
+  })
+
+  test('fetches the account invite code with a GET request and builds the share link', async () => {
+    let capturedUrl = ''
+    let capturedMethod = ''
+    let capturedHeaders: Record<string, string> = {}
+    let capturedBody: unknown = 'unset'
+    const invite = await fetchInviteInfo(
+      { accessToken: 'tok_invite', domain: 'www.codebuddy.cn', expiresAt: null },
+      {
+        platform: 'win32',
+        fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+          capturedUrl = String(input)
+          capturedMethod = init?.method ?? ''
+          capturedHeaders = (init?.headers ?? {}) as Record<string, string>
+          capturedBody = init?.body
+          return new Response(
+            JSON.stringify({ code: 0, data: { invite_code: 'ab+c123', expires_at: 'never' } }),
+            { status: 200 }
+          )
+        }) as typeof fetch
+      }
+    )
+
+    assert.equal(capturedUrl, 'https://www.codebuddy.cn/activity/workbuddy/invitation/v2/my-code')
+    assert.equal(capturedMethod, 'GET')
+    assert.equal(capturedHeaders.Authorization, 'Bearer tok_invite')
+    assert.equal(capturedBody, undefined)
+    assert.equal(invite.inviteCode, 'ab+c123')
+    assert.equal(invite.inviteUrl, `${INVITE_LINK_BASE_URL}?inviteCode=ab%2Bc123`)
+    assert.equal(invite.expiresAt, null)
+  })
+
+  test('reads today activity status from the growth heatmap endpoint', async () => {
+    let capturedUrl = ''
+    let capturedMethod = ''
+    const status = await fetchActivityStatus(DEFAULT_MOCK_AUTH, {
+      now: () => MOCK_NOW_MS,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        capturedUrl = String(input)
+        capturedMethod = init?.method ?? ''
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              today: {
+                date: '2026-12-23',
+                score: 0,
+                is_active: false,
+                status_text: '开始使用以点亮今日热力墙'
+              }
+            }
+          }),
+          { status: 200 }
+        )
+      }) as typeof fetch
+    })
+
+    assert.equal(capturedUrl, 'https://www.codebuddy.cn/activity/growth/heatmap')
+    assert.equal(capturedMethod, 'GET')
+    assert.equal(status.date, '2026-12-23')
+    assert.equal(status.active, false)
+    assert.equal(status.score, 0)
+    assert.equal(status.statusText, '开始使用以点亮今日热力墙')
+
+    const active = await fetchActivityStatus(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            code: 0,
+            data: { today: { date: '2026-12-23', score: 2, is_active: false, status_text: '' } }
+          }),
+          { status: 200 }
+        )) as typeof fetch
+    })
+    assert.equal(active.active, true)
+    assert.equal(active.score, 2)
+    assert.equal(active.statusText, null)
+
+    await assert.rejects(
+      () => fetchActivityStatus(DEFAULT_MOCK_AUTH, {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })) as typeof fetch
+      }),
+      /缺少 today/
+    )
+  })
+
+  test('fetches and parses the activity calendar with streak and makeup cards', async () => {
+    const urls: string[] = []
+    const calendar = await fetchActivityCalendar(DEFAULT_MOCK_AUTH, {
+      now: () => MOCK_NOW_MS,
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input)
+        urls.push(url)
+        if (url.endsWith('/activity/growth/heatmap')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                cells: [
+                  { date: MOCK_TODAY, score: 2, has_new_buddy: false },
+                  { date: '2026-12-17', score: 0, has_new_buddy: false },
+                  { date: '2026-12-16', score: 12, has_new_buddy: true },
+                  { date: 'bad-date', score: 99, has_new_buddy: false }
+                ],
+                today: { date: MOCK_TODAY, score: 2, is_active: true, status_text: '今日已活跃' },
+                range: { start_date: '2025-12-19', end_date: MOCK_TODAY, days: 365 },
+                updated_at: '2026-12-18T02:00:00+08:00'
+              }
+            }),
+            { status: 200 }
+          )
+        }
+        if (url.endsWith('/activity/growth/streak')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                streak: {
+                  days: 2,
+                  month_total_days: 5,
+                  next_tier: '7d',
+                  next_tier_remaining: 5,
+                  makeup_dates: ['2026-12-17', 'bad-date', '2026-12-17']
+                },
+                makeup_cards: { balance: 1, max: 4 },
+                timezone: 'Asia/Shanghai',
+                launch_date: '2026-06-17'
+              }
+            }),
+            { status: 200 }
+          )
+        }
+        return new Response('{}', { status: 404 })
+      }) as typeof fetch
+    })
+
+    assert.deepEqual(urls.sort(), [
+      'https://www.codebuddy.cn/activity/growth/heatmap',
+      'https://www.codebuddy.cn/activity/growth/streak'
+    ])
+    assert.deepEqual(calendar.cells, [
+      { date: '2026-12-16', score: 12, hasNewBuddy: true },
+      { date: '2026-12-17', score: 0, hasNewBuddy: false },
+      { date: MOCK_TODAY, score: 2, hasNewBuddy: false }
+    ])
+    assert.equal(calendar.today.active, true)
+    assert.equal(calendar.today.score, 2)
+    assert.deepEqual(calendar.range, { startDate: '2025-12-19', endDate: MOCK_TODAY, days: 365 })
+    assert.equal(calendar.updatedAt, '2026-12-18T02:00:00+08:00')
+    assert.deepEqual(calendar.streak, {
+      days: 2,
+      monthTotalDays: 5,
+      nextTier: '7d',
+      nextTierRemaining: 5,
+      makeupDates: ['2026-12-17']
+    })
+    assert.deepEqual(calendar.makeupCards, { balance: 1, max: 4 })
+    assert.equal(calendar.launchDate, '2026-06-17')
+    assert.equal(calendar.timezone, 'Asia/Shanghai')
+  })
+
+  test('uses a makeup card and maps makeup business errors', async () => {
+    let capturedUrl = ''
+    let capturedMethod = ''
+    let capturedBody = ''
+    await useActivityMakeupCard(
+      { accessToken: 'tok_makeup', domain: 'www.codebuddy.cn', expiresAt: null },
+      '2026-12-17',
+      {
+        fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+          capturedUrl = String(input)
+          capturedMethod = init?.method ?? ''
+          capturedBody = typeof init?.body === 'string' ? init.body : ''
+          return new Response(JSON.stringify({ code: 0, msg: 'OK' }), { status: 200 })
+        }) as typeof fetch
+      }
+    )
+    assert.equal(capturedUrl, 'https://www.codebuddy.cn/activity/growth/makeup-cards/use')
+    assert.equal(capturedMethod, 'POST')
+    assert.equal(capturedBody, '{"target_date":"2026-12-17"}')
+
+    await assert.rejects(
+      () => useActivityMakeupCard(DEFAULT_MOCK_AUTH, '2026-12-17', {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ code: 403, msg: 'no makeup card balance' }), { status: 403 })) as typeof fetch
+      }),
+      /补签卡不足/
+    )
+    await assert.rejects(
+      () => useActivityMakeupCard(DEFAULT_MOCK_AUTH, '2026-12-17', {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ code: 400, msg: 'date is not broken, no makeup needed' }), { status: 400 })) as typeof fetch
+      }),
+      /无需补签/
+    )
+    await assert.rejects(
+      () => useActivityMakeupCard(DEFAULT_MOCK_AUTH, 'bad-date', {
+        fetchImpl: (async () => {
+          throw new Error('should not fetch')
+        }) as typeof fetch
+      }),
+      /日期格式无效/
+    )
+  })
+
+  test('rejects invite responses without an invite code', async () => {
+    await assert.rejects(
+      () => fetchInviteInfo(DEFAULT_MOCK_AUTH, {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ code: 0, data: { invite_code: '  ' } }), { status: 200 })) as typeof fetch
+      }),
+      /未返回邀请码/
+    )
+  })
+
+  test('fetches and parses invite records sorted by registration time', async () => {
+    let capturedUrl = ''
+    let capturedMethod = ''
+    const records = await fetchInviteRecords(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        capturedUrl = String(input)
+        capturedMethod = init?.method ?? ''
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            friends: [
+              {
+                user_id: 'u-old', user_name: '老朋友', email: 'old@example.com',
+                registered_at: '2026-12-01 08:00:00', activated: true,
+                credits_tags: [5, '10', 'bad'], granted_credits: 15,
+                reward_display: '+15 积分', note: '首邀奖励'
+              },
+              {
+                user_id: 'u-new', user_name: '新朋友', email: '',
+                registered_at: '2026-12-20T10:30:00+08:00', activated: false,
+                credits_tags: [], granted_credits: 0, reward_display: '', note: ''
+              }
+            ],
+            total_invited: 2,
+            total_used: 1,
+            total_credits: 15
+          }
+        }), { status: 200 })
+      }) as typeof fetch
+    })
+    assert.equal(capturedUrl, 'https://www.codebuddy.cn/activity/workbuddy/invitation/v2/invite-records')
+    assert.equal(capturedMethod, 'GET')
+    assert.equal(records.totalInvited, 2)
+    assert.equal(records.totalUsed, 1)
+    assert.equal(records.totalCredits, 15)
+    assert.deepEqual(records.friends.map(friend => friend.userId), ['u-new', 'u-old'])
+    assert.equal(records.friends[1].email, 'old@example.com')
+    assert.equal(records.friends[1].activated, true)
+    assert.deepEqual(records.friends[1].creditsTags, [5, 10])
+    assert.equal(records.friends[1].grantedCredits, 15)
+    assert.equal(records.friends[1].rewardDisplay, '+15 积分')
+    assert.equal(records.friends[1].note, '首邀奖励')
+    assert.equal(records.friends[0].registeredAt, '2026-12-20T10:30:00+08:00')
+    assert.equal(records.friends[0].registeredAt !== null, true)
+  })
+})
+
+describe('buddy travel api', () => {
+  test('fetches travel status with server timestamps in milliseconds', async () => {
+    let capturedUrl = ''
+    let capturedMethod = ''
+    const status = await fetchTravelStatus(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        capturedUrl = String(input)
+        capturedMethod = init?.method ?? ''
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            state: 'traveling',
+            buddy_id: 51473929,
+            record_id: 123999523,
+            location: { id: 1, code: 'coffee', name: '咖啡馆' },
+            depart_at: 1798016036,
+            arrive_at: 1798019636,
+            server_now: 1798017000,
+            letter: null,
+            use_deeplink: '',
+            daily_limit_reached: true,
+            duration_hours: 2,
+            reward_credit: 0,
+            reward_type: '',
+            reward_energy: 0
+          }
+        }), { status: 200 })
+      }) as typeof fetch
+    })
+    assert.equal(capturedUrl, 'https://www.codebuddy.cn/activity/growth/buddy/travel/status')
+    assert.equal(capturedMethod, 'GET')
+    assert.equal(status.state, 'traveling')
+    assert.equal(status.buddyId, 51473929)
+    assert.equal(status.recordId, 123999523)
+    assert.deepEqual(status.location, { id: 1, code: 'coffee', name: '咖啡馆' })
+    assert.equal(status.departAt, 1798016036000)
+    assert.equal(status.arriveAt, 1798019636000)
+    assert.equal(status.serverNow, 1798017000000)
+    assert.equal(status.dailyLimitReached, true)
+    assert.equal(status.durationHours, 2)
+    assert.equal(status.rewardType, null)
+    assert.equal(status.useDeeplink, null)
+
+    const withLetter = await fetchTravelStatus(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async () => new Response(JSON.stringify({
+        code: 0,
+        data: {
+          state: 'arrived',
+          location: { id: 11, name: '职场的朋友演播厅' },
+          letter: { id: 25, text: '亲爱的铲屎官', guide_text: '听听 Buddy 的故事' },
+          use_deeplink: 'workbuddy://expert?id=1',
+          reward_type: 'credit',
+          reward_credit: 10,
+          daily_limit_reached: false
+        }
+      }), { status: 200 })) as typeof fetch
+    })
+    assert.equal(withLetter.state, 'arrived')
+    assert.equal(withLetter.letter?.text, '亲爱的铲屎官')
+    assert.equal(withLetter.letter?.guideText, '听听 Buddy 的故事')
+    assert.equal(withLetter.useDeeplink, 'workbuddy://expert?id=1')
+    assert.equal(withLetter.rewardType, 'credit')
+    assert.equal(withLetter.rewardCredit, 10)
+
+    await assert.rejects(() => fetchTravelStatus(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async () => new Response(JSON.stringify({ code: 0, data: null }), { status: 200 })) as typeof fetch
+    }), /缺少 data/)
+  })
+
+  test('fetches buddy info and sorts travel locations', async () => {
+    const buddy = await fetchBuddyInfo(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async () => new Response(JSON.stringify({ code: 0, data: { buddy: {
+        instance_id: 51473929, name: '星际喵', personality: '愿景探索者', rarity: 'SR', soul_desc: '勇于探索'
+      } } }), { status: 200 })) as typeof fetch
+    })
+    assert.equal(buddy?.name, '星际喵')
+    assert.equal(buddy?.rarity, 'SR')
+    assert.equal(buddy?.personality, '愿景探索者')
+
+    const none = await fetchBuddyInfo(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async () => new Response(JSON.stringify({ code: 0, data: { buddy: null } }), { status: 200 })) as typeof fetch
+    })
+    assert.equal(none, null)
+
+    let capturedUrl = ''
+    const config = await fetchTravelConfig(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async (input: string | URL | Request) => {
+        capturedUrl = String(input)
+        return new Response(JSON.stringify({ code: 0, data: { locations: [
+          { id: 1, code: 'coffee', name: '咖啡馆', description: '手冲咖啡', duration_hours_min: 1, duration_hours_max: 4,
+            reward_credit_min: 5, reward_credit_max: 10, reward_energy_min: 0, reward_energy_max: 0, expire_at: '', sort: 1 },
+          { id: 11, code: 'zhichang', name: '职场的朋友演播厅', description: '跨年演讲', duration_hours_min: 1, duration_hours_max: 4,
+            reward_credit_min: 5, reward_credit_max: 10, reward_energy_min: 0, reward_energy_max: 0,
+            expire_at: '2027-01-01T00:00:00+08:00', sort: 0 }
+        ] } }), { status: 200 })
+      }) as typeof fetch
+    })
+    assert.equal(capturedUrl, 'https://www.codebuddy.cn/activity/growth/buddy/travel/config')
+    assert.deepEqual(config.locations.map(location => location.id), [11, 1])
+    assert.equal(config.locations[0].description, '跨年演讲')
+    assert.equal(config.locations[0].expireAt, '2027-01-01T00:00:00+08:00')
+    assert.equal(config.locations[1].expireAt, null)
+  })
+
+  test('departs to a chosen location and maps depart errors', async () => {
+    let capturedUrl = ''
+    let capturedMethod = ''
+    let capturedBody = ''
+    const status = await departTravel(DEFAULT_MOCK_AUTH, 1, {
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        capturedUrl = String(input)
+        capturedMethod = init?.method ?? ''
+        capturedBody = typeof init?.body === 'string' ? init.body : ''
+        return new Response(JSON.stringify({ code: 0, data: {
+          state: 'traveling',
+          location: { id: 1, code: 'coffee', name: '咖啡馆' },
+          depart_at: 1798016036,
+          arrive_at: 1798019636,
+          daily_limit_reached: true
+        } }), { status: 200 })
+      }) as typeof fetch
+    })
+    assert.equal(capturedUrl, 'https://www.codebuddy.cn/activity/growth/buddy/travel/depart')
+    assert.equal(capturedMethod, 'POST')
+    assert.equal(capturedBody, '{"location_id":1}')
+    assert.equal(status.state, 'traveling')
+    assert.equal(status.location?.name, '咖啡馆')
+    assert.equal(status.arriveAt, 1798019636000)
+
+    const cases: Array<[number, string, RegExp]> = [
+      [429, 'daily limit reached', /今日已旅行过/],
+      [400, 'no active buddy', /还没有领养 Buddy/],
+      [400, 'already traveling', /已经在旅行中/],
+      [400, 'location not available', /地点当前不可用/]
+    ]
+    for (const [statusCode, message, pattern] of cases) {
+      await assert.rejects(() => departTravel(DEFAULT_MOCK_AUTH, 1, {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ code: statusCode, msg: message }), { status: statusCode })) as typeof fetch
+      }), pattern)
+    }
+    await assert.rejects(() => departTravel(DEFAULT_MOCK_AUTH, 0, {
+      fetchImpl: (async () => { throw new Error('should not fetch') }) as typeof fetch
+    }), /地点无效/)
+  })
+
+  test('claims travel rewards and maps claim errors', async () => {
+    let capturedBody = ''
+    const claim = await claimTravelReward(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+        capturedBody = typeof init?.body === 'string' ? init.body : ''
+        return new Response(JSON.stringify({ code: 0, data: {
+          state: 'idle',
+          daily_limit_reached: true,
+          reward_type: 'credit',
+          reward_credit: 9,
+          reward_energy: 0,
+          letter: { id: 1, text: '亲爱的铲屎官', guide_text: '快来看' },
+          use_deeplink: 'workbuddy://discover'
+        } }), { status: 200 })
+      }) as typeof fetch
+    })
+    assert.equal(capturedBody, '{}')
+    assert.equal(claim.status?.state, 'idle')
+    assert.equal(claim.rewardType, 'credit')
+    assert.equal(claim.rewardAmount, 9)
+    assert.equal(claim.letter?.text, '亲爱的铲屎官')
+    assert.equal(claim.letter?.guideText, '快来看')
+    assert.equal(claim.message, '旅行奖励已领取：+9 积分')
+
+    const energy = await claimTravelReward(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async () => new Response(JSON.stringify({ code: 0, data: {
+        state: 'idle', reward_type: 'energy', reward_credit: 0, reward_energy: 3
+      } }), { status: 200 })) as typeof fetch
+    })
+    assert.equal(energy.rewardType, 'energy')
+    assert.equal(energy.rewardAmount, 3)
+    assert.ok(energy.message.includes('能量'))
+
+    const cases: Array<[number, string, RegExp]> = [
+      [400, 'not arrived yet', /还未到达/],
+      [400, 'no unclaimed travel', /没有可领取/],
+      [500, 'grant credits failed', /发放失败/]
+    ]
+    for (const [statusCode, message, pattern] of cases) {
+      await assert.rejects(() => claimTravelReward(DEFAULT_MOCK_AUTH, {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ code: statusCode, msg: message }), { status: statusCode })) as typeof fetch
+      }), pattern)
+    }
+  })
+})
+
+describe('activity chat trigger', () => {
+  test('runs the cheapest model with the account token in an isolated config dir', async () => {
+    let capturedCommand = ''
+    let capturedArgs: string[] = []
+    let capturedOptions: Record<string, unknown> = {}
+    await triggerActivityChat(
+      { accessToken: 'tok_activity', domain: 'www.codebuddy.cn' },
+      {
+        platform: 'win32',
+        env: { PATH: 'C:\\tools', TEMP: 'C:\\temp', CODEBUDDY_API_KEY: 'should-not-leak' },
+        cliCommand: 'codebuddy-test',
+        execFileImpl: ((file: string, args: string[], options: Record<string, unknown>, callback: (error: null, stdout: string, stderr: string) => void) => {
+          capturedCommand = file
+          capturedArgs = args
+          capturedOptions = options
+          callback(null, JSON.stringify([{ type: 'result', subtype: 'success', is_error: false, result: '你好！' }]), '')
+        }) as unknown as typeof ExecFileFn
+      }
+    )
+
+    assert.equal(capturedCommand, 'codebuddy-test')
+    assert.equal(capturedArgs[0], '-p')
+    assert.equal(capturedArgs[1], ACTIVITY_CHAT_PROMPT)
+    assert.equal(capturedArgs[capturedArgs.indexOf('--model') + 1], ACTIVITY_CHAT_MODEL)
+    assert.equal(capturedArgs[capturedArgs.indexOf('--output-format') + 1], 'json')
+    const env = capturedOptions.env as Record<string, string | undefined>
+    assert.equal(env.CODEBUDDY_AUTH_TOKEN, 'tok_activity')
+    assert.equal(env.CODEBUDDY_API_KEY_DISABLED, '1')
+    assert.equal(env.CODEBUDDY_API_KEY, undefined)
+    assert.ok(String(env.CODEBUDDY_CONFIG_DIR).startsWith('C:\\temp\\codebuddy-activity-'))
+    assert.equal(capturedOptions.cwd, env.CODEBUDDY_CONFIG_DIR)
+    assert.equal(capturedOptions.windowsHide, true)
+  })
+
+  test('turns CLI errors into failures without leaking the account token', async () => {
+    let failure = ''
+    try {
+      await triggerActivityChat(
+        { accessToken: 'tok_secret_activity', domain: 'www.codebuddy.cn' },
+        {
+          platform: 'win32',
+          env: { PATH: '', TEMP: 'C:\\temp' },
+          cliCommand: 'codebuddy-test',
+          execFileImpl: ((_file: string, _args: string[], _options: Record<string, unknown>, callback: (error: null, stdout: string, stderr: string) => void) => {
+            callback(null, '400 model not allowed tok_secret_activity', '')
+          }) as unknown as typeof ExecFileFn
+        }
+      )
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+    }
+    assert.ok(failure.includes('[redacted]'))
+    assert.ok(!failure.includes('tok_secret_activity'))
   })
 })
 
@@ -925,6 +1704,295 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
     await worker.deactivate()
   })
 
+  test('auto-triggers the cheapest activity chat once per Beijing day when inactive', async () => {
+    let now = MOCK_NOW_MS
+    let active = false
+    let activityFetches = 0
+    let chats = 0
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => now,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => {
+        activityFetches += 1
+        return { date: MOCK_TODAY, active, score: active ? 2 : 0, statusText: null }
+      },
+      triggerActivityChat: async () => {
+        chats += 1
+        active = true
+      }
+    })
+
+    const host = mockHost({
+      settings: { autoActivity: true, autoCheckin: true, refreshIntervalSeconds: 60 }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    assert.equal(chats, 1)
+    assert.equal(activityFetches, 2)
+    assert.equal((await worker.request('accounts.list', {})).accounts[0].activity, 'active')
+
+    await worker.command('refresh')
+    assert.equal(chats, 1)
+    assert.equal(activityFetches, 2)
+
+    now += 24 * 60 * 60 * 1000
+    active = false
+    await worker.command('refresh')
+    assert.equal(chats, 2)
+    assert.equal(activityFetches, 4)
+    assert.equal((await worker.request('accounts.list', {})).accounts[0].activity, 'active')
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  })
+
+  test('keeps activity pending without an error while the server catches up', async () => {
+    let now = MOCK_NOW_MS
+    let active = false
+    let chats = 0
+    let activityFetches = 0
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => now,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => {
+        activityFetches += 1
+        return { date: MOCK_TODAY, active, score: active ? 2 : 0, statusText: null }
+      },
+      triggerActivityChat: async () => {
+        chats += 1
+      }
+    })
+
+    const host = mockHost({ settings: { autoActivity: true, autoCheckin: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(chats, 1)
+    assert.equal(activityFetches, 2)
+    assert.equal(account.activity, 'triggered')
+    assert.equal(account.error, null)
+
+    await worker.command('refresh')
+    assert.equal(activityFetches, 2)
+
+    now += 61 * 1000
+    active = true
+    await worker.command('refresh')
+    account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.activity, 'active')
+    assert.equal(account.error, null)
+    assert.equal(chats, 1)
+    assert.equal(activityFetches, 3)
+    await worker.deactivate()
+  })
+
+  test('skips the activity chat when the account is already active today', async () => {
+    let activityFetches = 0
+    let chats = 0
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => {
+        activityFetches += 1
+        return { date: MOCK_TODAY, active: true, score: 3, statusText: null }
+      },
+      triggerActivityChat: async () => {
+        chats += 1
+      }
+    })
+
+    const host = mockHost({ settings: { autoActivity: true, autoCheckin: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    assert.equal(chats, 0)
+    assert.equal(activityFetches, 1)
+    assert.equal((await worker.request('accounts.list', {})).accounts[0].activity, 'active')
+
+    await worker.command('refresh')
+    assert.equal(chats, 0)
+    assert.equal(activityFetches, 1)
+    await worker.deactivate()
+  })
+
+  test('allows manual activity trigger when automatic activity is disabled', async () => {
+    let active = false
+    let activityFetches = 0
+    let chats = 0
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => {
+        activityFetches += 1
+        return { date: MOCK_TODAY, active, score: active ? 2 : 0, statusText: null }
+      },
+      triggerActivityChat: async () => {
+        chats += 1
+        active = true
+      }
+    })
+
+    const host = mockHost({ settings: { autoActivity: false, autoCheckin: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(chats, 0)
+    assert.ok(activityFetches >= 1)
+    assert.equal(account.activity, 'pending')
+
+    const result = await worker.request('accounts.action', { action: 'activity', id: account.id })
+    assert.equal(chats, 1)
+    assert.equal(result.accounts[0].activity, 'active')
+    assert.ok(result.message?.includes('点亮'))
+    await worker.deactivate()
+  })
+
+  test('cools down after an activity chat failure before retrying', async () => {
+    let now = MOCK_NOW_MS
+    let activityFetches = 0
+    let chats = 0
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => now,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => {
+        activityFetches += 1
+        return { date: MOCK_TODAY, active: false, score: 0, statusText: null }
+      },
+      triggerActivityChat: async () => {
+        chats += 1
+        throw new Error('CLI failed')
+      }
+    })
+
+    const host = mockHost({ settings: { autoActivity: true, autoCheckin: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    assert.equal(chats, 1)
+    assert.equal(activityFetches, 1)
+    const failed = await worker.request('accounts.list', {})
+    assert.ok(failed.accounts[0].error?.includes('CLI failed'))
+
+    await worker.command('refresh')
+    assert.equal(chats, 1)
+    assert.equal(activityFetches, 1)
+
+    now += 11 * 60 * 1000
+    await worker.command('refresh')
+    assert.equal(chats, 2)
+    assert.equal(activityFetches, 2)
+    await worker.deactivate()
+  })
+
+  test('returns the activity calendar through the panel bridge', async () => {
+    let calendarCalls = 0
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityCalendar: async () => {
+        calendarCalls += 1
+        return SAMPLE_ACTIVITY_CALENDAR
+      }
+    })
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+    const calendar = await worker.request('accounts.calendar', { id: account.id })
+    assert.equal(calendarCalls, 1)
+    assert.equal(calendar.streak.days, 2)
+    assert.equal(calendar.cells[1].score, 32)
+    assert.equal(calendar.makeupCards.balance, 1)
+    await worker.deactivate()
+  })
+
+  test('uses a makeup card and refreshes the calendar through the panel bridge', async () => {
+    const makeupCalls: string[] = []
+    let balance = 1
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityCalendar: async () => ({
+        ...SAMPLE_ACTIVITY_CALENDAR,
+        streak: {
+          ...SAMPLE_ACTIVITY_CALENDAR.streak,
+          makeupDates: makeupCalls.length > 0 ? ['2026-12-16'] : []
+        },
+        makeupCards: { balance, max: 4 }
+      }),
+      useActivityMakeupCard: async (_auth, targetDate) => {
+        makeupCalls.push(targetDate)
+        balance = 0
+      }
+    })
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+
+    await assert.rejects(
+      () => worker.request('accounts.makeup', { id: account.id, date: '2026/12/16' }),
+      /格式无效/
+    )
+
+    const result = await worker.request('accounts.makeup', { id: account.id, date: '2026-12-16' })
+    assert.deepEqual(makeupCalls, ['2026-12-16'])
+    assert.equal(result.message, '已补签 2026-12-16')
+    assert.deepEqual(result.calendar?.streak.makeupDates, ['2026-12-16'])
+    assert.equal(result.calendar?.makeupCards.balance, 0)
+    await worker.deactivate()
+  })
+
+  test('surfaces makeup API errors through the panel bridge', async () => {
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      useActivityMakeupCard: async () => {
+        throw new Error('补签卡不足，连签 7 / 14 / 28 天并兑换奖励可获得补签卡')
+      }
+    })
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+    await assert.rejects(
+      () => worker.request('accounts.makeup', { id: account.id, date: '2026-12-16' }),
+      /补签卡不足/
+    )
+    await worker.deactivate()
+  })
+
   test('opens account management from the status bar command without refreshing balances', async () => {
     let opened = false
     let refreshCount = 0
@@ -1047,6 +2115,356 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
     assert.equal(r1, 'CodeBuddy 积分余额: 500')
     assert.equal(r2, 'CodeBuddy 积分余额: 500')
 
+    await worker.deactivate()
+  })
+})
+
+describe('buddy auto travel worker', () => {
+  type TestDeps = Parameters<typeof workerModule.setRuntimeDepsForTest>[0]
+
+  function makeDeps(overrides: TestDeps = {}): TestDeps {
+    return {
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => ACTIVE_ACTIVITY_STATUS,
+      ...overrides
+    }
+  }
+
+  test('auto departs when idle, waits for arrival, then claims and refreshes balance', async () => {
+    let now = MOCK_NOW_MS
+    let phase: 'idle' | 'traveling' | 'arrived' = 'idle'
+    let arriveAtMs = 0
+    let statusCalls = 0
+    let buddyCalls = 0
+    let configCalls = 0
+    const departedIds: number[] = []
+    let claimCalls = 0
+    let balance = 500
+
+    const currentStatus = (): TravelStatus => {
+      if (phase === 'idle') return { ...IDLE_TRAVEL_STATUS, dailyLimitReached: false, serverNow: now }
+      if (phase === 'traveling') {
+        return {
+          ...IDLE_TRAVEL_STATUS, state: 'traveling', dailyLimitReached: true,
+          location: { id: 11, code: 'zhichang_pengyou_v2', name: '职场的朋友演播厅' },
+          departAt: arriveAtMs - 2 * 3600 * 1000, arriveAt: arriveAtMs, serverNow: now
+        }
+      }
+      return {
+        ...IDLE_TRAVEL_STATUS, state: 'arrived', dailyLimitReached: false,
+        location: { id: 11, code: 'zhichang_pengyou_v2', name: '职场的朋友演播厅' },
+        departAt: arriveAtMs - 2 * 3600 * 1000, arriveAt: arriveAtMs, serverNow: now
+      }
+    }
+
+    workerModule.setRuntimeDepsForTest(makeDeps({
+      now: () => now,
+      fetchBalance: async () => ({ credits: balance, formatted: String(balance) }),
+      fetchTravelStatus: async () => {
+        statusCalls += 1
+        return currentStatus()
+      },
+      fetchBuddyInfo: async () => {
+        buddyCalls += 1
+        return SAMPLE_BUDDY
+      },
+      fetchTravelConfig: async () => {
+        configCalls += 1
+        return { locations: SAMPLE_TRAVEL_LOCATIONS }
+      },
+      departTravel: async (_auth, locationId) => {
+        departedIds.push(locationId)
+        arriveAtMs = now + 2 * 3600 * 1000
+        phase = 'traveling'
+        return currentStatus()
+      },
+      claimTravelReward: async () => {
+        claimCalls += 1
+        balance = 509
+        phase = 'idle'
+        return {
+          status: { ...IDLE_TRAVEL_STATUS, dailyLimitReached: true, serverNow: now },
+          rewardType: 'credit', rewardAmount: 9,
+          letter: { id: 1, text: '亲爱的铲屎官', guideText: null },
+          message: '旅行奖励已领取：+9 积分'
+        }
+      }
+    }))
+
+    const host = mockHost({ settings: {
+      autoCheckin: false, autoActivity: false, autoTravel: true, autoRenew: false, refreshIntervalSeconds: 60
+    } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    assert.equal(statusCalls, 1)
+    assert.equal(buddyCalls, 1)
+    assert.equal(configCalls, 1)
+    assert.deepEqual(departedIds, [11])
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travel, 'traveling')
+    assert.equal(account.travelLocationName, '职场的朋友演播厅')
+    assert.equal(account.travelArriveAt, arriveAtMs)
+    assert.equal(account.balance, '500')
+    assert.equal(account.travelError, null)
+
+    await worker.command('refresh')
+    assert.equal(statusCalls, 1)
+    assert.equal(claimCalls, 0)
+
+    now = arriveAtMs + 20 * 1000
+    phase = 'arrived'
+    await worker.command('refresh')
+    assert.equal(statusCalls, 2)
+    assert.equal(claimCalls, 1)
+    account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travel, 'done')
+    assert.equal(account.balance, '509')
+    assert.equal(account.travelError, null)
+
+    await worker.command('refresh')
+    assert.equal(statusCalls, 2)
+    assert.equal(claimCalls, 1)
+
+    now += 24 * 60 * 60 * 1000
+    await worker.command('refresh')
+    assert.equal(statusCalls, 3)
+    assert.deepEqual(departedIds, [11, 11])
+    account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travel, 'traveling')
+    await worker.deactivate()
+  })
+
+  test('skips travel without a buddy and retries after cooldown', async () => {
+    let now = MOCK_NOW_MS
+    let buddy: TravelBuddy | null = null
+    let statusCalls = 0
+    let buddyCalls = 0
+    const departed: number[] = []
+
+    workerModule.setRuntimeDepsForTest(makeDeps({
+      now: () => now,
+      fetchTravelStatus: async () => {
+        statusCalls += 1
+        return { ...IDLE_TRAVEL_STATUS, dailyLimitReached: false }
+      },
+      fetchBuddyInfo: async () => {
+        buddyCalls += 1
+        return buddy
+      },
+      fetchTravelConfig: async () => ({ locations: SAMPLE_TRAVEL_LOCATIONS }),
+      departTravel: async (_auth, locationId) => {
+        departed.push(locationId)
+        return {
+          ...IDLE_TRAVEL_STATUS, state: 'traveling', dailyLimitReached: true,
+          location: { id: locationId, code: 'coffee', name: '咖啡馆' },
+          departAt: now, arriveAt: now + 3600000
+        }
+      }
+    }))
+
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false, autoTravel: true, autoRenew: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    assert.equal(statusCalls, 1)
+    assert.equal(buddyCalls, 1)
+    assert.deepEqual(departed, [])
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travel, 'noBuddy')
+    assert.equal(account.travelError, null)
+
+    now += 5 * 60 * 1000
+    await worker.command('refresh')
+    assert.equal(statusCalls, 1)
+    assert.equal(buddyCalls, 1)
+
+    now += 6 * 60 * 1000
+    buddy = SAMPLE_BUDDY
+    await worker.command('refresh')
+    assert.equal(statusCalls, 2)
+    assert.equal(buddyCalls, 2)
+    assert.deepEqual(departed, [11])
+    account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travel, 'traveling')
+    await worker.deactivate()
+  })
+
+  test('does not fetch travel again when today is already complete', async () => {
+    let statusCalls = 0
+    let buddyCalls = 0
+
+    workerModule.setRuntimeDepsForTest(makeDeps({
+      fetchTravelStatus: async () => {
+        statusCalls += 1
+        return IDLE_TRAVEL_STATUS
+      },
+      fetchBuddyInfo: async () => {
+        buddyCalls += 1
+        return SAMPLE_BUDDY
+      }
+    }))
+
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false, autoTravel: true, autoRenew: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travel, 'done')
+    assert.equal(statusCalls, 1)
+    assert.equal(buddyCalls, 0)
+
+    await worker.command('refresh')
+    assert.equal(statusCalls, 1)
+    await worker.deactivate()
+  })
+
+  test('supports manual travel and claim when automatic travel is disabled', async () => {
+    let now = MOCK_NOW_MS
+    let phase: 'idle' | 'arrived' = 'idle'
+    const departed: number[] = []
+    let claims = 0
+
+    workerModule.setRuntimeDepsForTest(makeDeps({
+      now: () => now,
+      fetchBalance: async () => ({ credits: claims > 0 ? 510 : 500, formatted: claims > 0 ? '510' : '500' }),
+      fetchTravelStatus: async () => phase === 'idle'
+        ? { ...IDLE_TRAVEL_STATUS, dailyLimitReached: false }
+        : { ...IDLE_TRAVEL_STATUS, state: 'arrived', location: { id: 1, code: 'coffee', name: '咖啡馆' }, arriveAt: now },
+      fetchBuddyInfo: async () => SAMPLE_BUDDY,
+      fetchTravelConfig: async () => ({ locations: SAMPLE_TRAVEL_LOCATIONS }),
+      departTravel: async (_auth, locationId) => {
+        departed.push(locationId)
+        return {
+          ...IDLE_TRAVEL_STATUS, state: 'traveling', dailyLimitReached: true,
+          location: { id: locationId, code: 'coffee', name: '咖啡馆' },
+          departAt: now, arriveAt: now + 3600000
+        }
+      },
+      claimTravelReward: async () => {
+        claims += 1
+        phase = 'idle'
+        return {
+          status: { ...IDLE_TRAVEL_STATUS, dailyLimitReached: true },
+          rewardType: 'credit', rewardAmount: 10, letter: null, message: '旅行奖励已领取：+10 积分'
+        }
+      }
+    }))
+
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false, autoTravel: false, autoRenew: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travel, 'unknown')
+    assert.deepEqual(departed, [])
+
+    const departedSnap = await worker.request('accounts.action', { action: 'travel', id: account.id, locationId: 1 })
+    assert.deepEqual(departed, [1])
+    assert.ok(departedSnap.message?.includes('已派出'))
+    assert.equal(departedSnap.accounts[0].travel, 'traveling')
+
+    phase = 'arrived'
+    now += 3600000 + 20000
+    const claimSnap = await worker.request('accounts.action', { action: 'travel', id: account.id })
+    assert.equal(claims, 1)
+    assert.ok(claimSnap.message?.includes('已领取猫猫旅行奖励'))
+    assert.ok(claimSnap.message?.includes('+10 积分'))
+    assert.equal(claimSnap.accounts[0].balance, '510')
+    assert.equal(claimSnap.accounts[0].travel, 'done')
+    await worker.deactivate()
+  })
+
+  test('surfaces travel failures and cools down before retrying', async () => {
+    let now = MOCK_NOW_MS
+    let departAttempts = 0
+
+    workerModule.setRuntimeDepsForTest(makeDeps({
+      now: () => now,
+      fetchTravelStatus: async () => ({ ...IDLE_TRAVEL_STATUS, dailyLimitReached: false }),
+      fetchBuddyInfo: async () => SAMPLE_BUDDY,
+      fetchTravelConfig: async () => ({ locations: SAMPLE_TRAVEL_LOCATIONS }),
+      departTravel: async () => {
+        departAttempts += 1
+        throw new Error('该旅行地点当前不可用，请换一个地点')
+      }
+    }))
+
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false, autoTravel: true, autoRenew: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    assert.equal(departAttempts, 1)
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travelError, '该旅行地点当前不可用，请换一个地点')
+    assert.equal(account.travel, 'unknown')
+
+    now += 60 * 1000
+    await worker.command('refresh')
+    assert.equal(departAttempts, 1)
+
+    now += 10 * 60 * 1000
+    await worker.command('refresh')
+    assert.equal(departAttempts, 2)
+    await worker.deactivate()
+  })
+
+  test('keeps arrived state without an error when the claim is not ready yet', async () => {
+    let now = MOCK_NOW_MS
+    let claimAttempts = 0
+    let claimReady = false
+
+    workerModule.setRuntimeDepsForTest(makeDeps({
+      now: () => now,
+      fetchTravelStatus: async () => ({
+        ...IDLE_TRAVEL_STATUS, state: 'arrived', dailyLimitReached: false,
+        location: { id: 1, code: 'coffee', name: '咖啡馆' }, arriveAt: now
+      }),
+      fetchBuddyInfo: async () => SAMPLE_BUDDY,
+      claimTravelReward: async () => {
+        claimAttempts += 1
+        if (!claimReady) throw new Error('Buddy 还未到达，暂时不能领取奖励')
+        return {
+          status: { ...IDLE_TRAVEL_STATUS, dailyLimitReached: true },
+          rewardType: 'credit', rewardAmount: 8, letter: null, message: '旅行奖励已领取：+8 积分'
+        }
+      }
+    }))
+
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false, autoTravel: true, autoRenew: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    assert.equal(claimAttempts, 1)
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travelError, null)
+    assert.equal(account.travel, 'arrived')
+
+    now += 61 * 1000
+    claimReady = true
+    await worker.command('refresh')
+    assert.equal(claimAttempts, 2)
+    account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.travel, 'done')
+    assert.equal(account.travelError, null)
+    await worker.deactivate()
+  })
+
+  test('returns travel view through the panel bridge', async () => {
+    workerModule.setRuntimeDepsForTest(makeDeps({
+      fetchTravelStatus: async () => ({ ...IDLE_TRAVEL_STATUS, dailyLimitReached: false }),
+      fetchBuddyInfo: async () => SAMPLE_BUDDY,
+      fetchTravelConfig: async () => ({ locations: SAMPLE_TRAVEL_LOCATIONS })
+    }))
+
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false, autoTravel: false, autoRenew: false } })
+    const worker = await mountWorker(workerModule, { host })
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+    const view = await worker.request('accounts.travel', { id: account.id })
+    assert.equal(view.status.state, 'idle')
+    assert.equal(view.status.dailyLimitReached, false)
+    assert.equal(view.buddy?.name, '星际喵')
+    assert.deepEqual(view.locations.map(location => location.id), [11, 1])
+    assert.equal(view.autoTravel, false)
     await worker.deactivate()
   })
 })

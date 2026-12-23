@@ -1,3 +1,5 @@
+import { parsePlanInfo, type PlanInfo } from './packages.ts'
+
 export const STATUS_BAR_ITEM_ID = 'balance'
 export const REFRESH_COMMAND_ID = 'refresh'
 export const CHECKIN_COMMAND_ID = 'checkin'
@@ -12,6 +14,8 @@ export interface PluginConfig {
   dangerThreshold: number
   labelPrefix: string
   autoCheckin: boolean
+  autoActivity: boolean
+  autoTravel: boolean
   autoRenew: boolean
   notifyOnCheckin: boolean
   authFilePath: string
@@ -22,6 +26,7 @@ export interface BalanceCache {
   formatted: string
   updatedAt: number
   accountName?: string
+  plan?: PlanInfo
 }
 
 export interface CheckinCache {
@@ -34,12 +39,42 @@ export interface CheckinCache {
   updatedAt: number
 }
 
+export interface ActivityCache {
+  /** Beijing (UTC+8) date string: YYYY-MM-DD */
+  date: string
+  active: boolean
+  triggered: boolean
+  score?: number
+  updatedAt: number
+}
+
+export type TravelState = 'unknown' | 'idle' | 'traveling' | 'arrived'
+
+export interface TravelCache {
+  /** Beijing (UTC+8) date string when the status was observed */
+  date: string
+  state: TravelState
+  dailyLimitReached: boolean
+  noBuddy: boolean
+  locationId?: number
+  locationName?: string
+  departAt?: number
+  arriveAt?: number
+  /** Beijing date on which today's trip is complete and no more travel is possible */
+  doneDate?: string
+  rewardCredit?: number
+  rewardType?: string
+  updatedAt: number
+}
+
 export const DEFAULT_CONFIG: PluginConfig = {
   refreshIntervalSeconds: 60,
   warningThreshold: 100,
   dangerThreshold: 20,
   labelPrefix: 'CBC:',
   autoCheckin: true,
+  autoActivity: true,
+  autoTravel: true,
   autoRenew: true,
   notifyOnCheckin: true,
   authFilePath: ''
@@ -75,6 +110,12 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
   const autoCheckin =
     typeof source.autoCheckin === 'boolean' ? source.autoCheckin : DEFAULT_CONFIG.autoCheckin
 
+  const autoActivity =
+    typeof source.autoActivity === 'boolean' ? source.autoActivity : DEFAULT_CONFIG.autoActivity
+
+  const autoTravel =
+    typeof source.autoTravel === 'boolean' ? source.autoTravel : DEFAULT_CONFIG.autoTravel
+
   const notifyOnCheckin =
     typeof source.notifyOnCheckin === 'boolean'
       ? source.notifyOnCheckin
@@ -89,6 +130,8 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
     dangerThreshold,
     labelPrefix,
     autoCheckin,
+    autoActivity,
+    autoTravel,
     autoRenew: typeof source.autoRenew === 'boolean' ? source.autoRenew : DEFAULT_CONFIG.autoRenew,
     notifyOnCheckin,
     authFilePath
@@ -120,10 +163,15 @@ export function parseBalanceCache(raw: unknown): BalanceCache | null {
     typeof candidate.accountName === 'string' && candidate.accountName.trim().length > 0
       ? candidate.accountName.trim()
       : undefined
+  const plan = parsePlanInfo(candidate.plan) ?? undefined
 
-  return accountName
-    ? { credits, formatted, updatedAt, accountName }
-    : { credits, formatted, updatedAt }
+  return {
+    credits,
+    formatted,
+    updatedAt,
+    ...(accountName ? { accountName } : {}),
+    ...(plan ? { plan } : {})
+  }
 }
 
 export function parseCheckinCache(raw: unknown): CheckinCache | null {
@@ -157,6 +205,82 @@ export function parseCheckinCache(raw: unknown): CheckinCache | null {
     active: candidate.active,
     ...(credit !== undefined ? { credit } : {}),
     ...(streakDays !== undefined ? { streakDays } : {}),
+    updatedAt: candidate.updatedAt
+  }
+}
+
+export function parseActivityCache(raw: unknown): ActivityCache | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const candidate = raw as Record<string, unknown>
+  if (
+    typeof candidate.date !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(candidate.date) ||
+    typeof candidate.active !== 'boolean' ||
+    typeof candidate.triggered !== 'boolean' ||
+    typeof candidate.updatedAt !== 'number' ||
+    !Number.isFinite(candidate.updatedAt)
+  ) {
+    return null
+  }
+
+  const score =
+    typeof candidate.score === 'number' && Number.isFinite(candidate.score)
+      ? candidate.score
+      : undefined
+
+  return {
+    date: candidate.date,
+    active: candidate.active,
+    triggered: candidate.triggered,
+    ...(score !== undefined ? { score } : {}),
+    updatedAt: candidate.updatedAt
+  }
+}
+
+export function parseTravelCache(raw: unknown): TravelCache | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const candidate = raw as Record<string, unknown>
+  if (
+    typeof candidate.date !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(candidate.date) ||
+    typeof candidate.state !== 'string' ||
+    !['unknown', 'idle', 'traveling', 'arrived'].includes(candidate.state) ||
+    typeof candidate.dailyLimitReached !== 'boolean' ||
+    typeof candidate.noBuddy !== 'boolean' ||
+    typeof candidate.updatedAt !== 'number' ||
+    !Number.isFinite(candidate.updatedAt)
+  ) {
+    return null
+  }
+
+  const optionalNumber = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined
+  const optionalString = (value: unknown) =>
+    typeof value === 'string' && value.length > 0 ? value : undefined
+  const locationId = optionalNumber(candidate.locationId)
+  const locationName = optionalString(candidate.locationName)
+  const departAt = optionalNumber(candidate.departAt)
+  const arriveAt = optionalNumber(candidate.arriveAt)
+  const doneDate = optionalString(candidate.doneDate)
+  const rewardCredit = optionalNumber(candidate.rewardCredit)
+  const rewardType = optionalString(candidate.rewardType)
+
+  return {
+    date: candidate.date,
+    state: candidate.state as TravelState,
+    dailyLimitReached: candidate.dailyLimitReached,
+    noBuddy: candidate.noBuddy,
+    ...(locationId !== undefined ? { locationId } : {}),
+    ...(locationName ? { locationName } : {}),
+    ...(departAt !== undefined ? { departAt } : {}),
+    ...(arriveAt !== undefined ? { arriveAt } : {}),
+    ...(doneDate ? { doneDate } : {}),
+    ...(rewardCredit !== undefined ? { rewardCredit } : {}),
+    ...(rewardType ? { rewardType } : {}),
     updatedAt: candidate.updatedAt
   }
 }
@@ -216,15 +340,17 @@ export function getBeijingDateString(ms: number): string {
 export interface TooltipOptions {
   cache: BalanceCache | null
   checkin?: CheckinCache | null
+  activity?: ActivityCache | null
   todayDate?: string
   lastError: string | null
   lastCheckinError?: string | null
+  lastActivityError?: string | null
   refreshing: boolean
   config: PluginConfig
 }
 
 export function buildTooltip(options: TooltipOptions): string {
-  const { cache, checkin, todayDate, lastError, lastCheckinError, refreshing, config } = options
+  const { cache, checkin, activity, todayDate, lastError, lastCheckinError, lastActivityError, refreshing, config } = options
   const lines: string[] = []
 
   if (cache) {
@@ -261,12 +387,26 @@ export function buildTooltip(options: TooltipOptions): string {
     }
   }
 
+  if (activity && (!todayDate || activity.date === todayDate)) {
+    if (activity.active) {
+      lines.push('今日活跃: 已点亮')
+    } else if (activity.triggered) {
+      lines.push('今日活跃: 已发送对话，等待状态更新')
+    } else {
+      lines.push('今日活跃: 未点亮')
+    }
+  }
+
   if (lastError) {
     lines.push(`最近刷新失败: ${lastError}`)
   }
 
   if (lastCheckinError) {
     lines.push(`最近签到失败: ${lastCheckinError}`)
+  }
+
+  if (lastActivityError) {
+    lines.push(`最近刷活跃失败: ${lastActivityError}`)
   }
 
   lines.push(

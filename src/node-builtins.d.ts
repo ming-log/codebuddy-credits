@@ -21,7 +21,10 @@ declare namespace NodeJS {
 declare var process: NodeJS.Process
 
 declare module 'node:fs/promises' {
+  export function access(path: string): Promise<void>
+  export function mkdir(path: string, options?: { recursive?: boolean }): Promise<void>
   export function readFile(path: string, encoding: 'utf8' | 'utf-8'): Promise<string>
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   export function writeFile(path: string, data: string, options: { flag: 'wx'; mode: number }): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
   export function unlink(path: string): Promise<void>
@@ -36,7 +39,7 @@ declare module 'node:child_process' {
   export function execFile(
     file: string,
     args: string[],
-    options: { cwd: string; windowsHide: boolean; timeout: number; signal: AbortSignal; maxBuffer?: number },
+    options: { cwd: string; windowsHide: boolean; timeout: number; signal?: AbortSignal; maxBuffer?: number; env?: Record<string, string | undefined> },
     callback: (
       error: (Error & { code?: string | number; killed?: boolean; signal?: string | null }) | null,
       stdout: string,
@@ -68,8 +71,10 @@ declare module 'node:https' {
 
 declare module 'node:os' {
   export function homedir(): string
+  export function tmpdir(): string
   const osModule: {
     homedir(): string
+    tmpdir(): string
   }
   export default osModule
 }

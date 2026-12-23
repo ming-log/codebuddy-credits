@@ -5,15 +5,40 @@ import {
   FREE_PACKAGE_CODES,
   PAID_PACKAGE_CODES,
   parseCreditPackageResponse,
+  resolvePlanInfo,
   summarizeCreditPackages,
-  type CreditPackage
+  type CreditPackage,
+  type PlanInfo
 } from './packages.ts'
+import type {
+  AccountInvite,
+  ActivityCalendar,
+  ActivityCalendarCell,
+  ActivityCalendarToday,
+  InviteRecord,
+  InviteRecords,
+  TravelBuddy,
+  TravelLetter,
+  TravelLocation,
+  TravelStatus
+} from './protocol.ts'
 
 const BILLING_PATH = '/billing/meter/get-user-resource-summary'
 const PAID_PACKAGES_PATH = '/billing/meter/get-user-resource-paid-packages'
 const FREE_PACKAGES_PATH = '/billing/meter/get-user-resource-free-packages'
 const CHECKIN_STATUS_PATH = '/v2/billing/meter/checkin-activity-status'
 const DAILY_CHECKIN_PATH = '/v2/billing/meter/daily-checkin'
+const INVITE_CODE_PATH = '/activity/workbuddy/invitation/v2/my-code'
+const INVITE_RECORDS_PATH = '/activity/workbuddy/invitation/v2/invite-records'
+const ACTIVITY_STATUS_PATH = '/activity/growth/heatmap'
+const ACTIVITY_STREAK_PATH = '/activity/growth/streak'
+const ACTIVITY_MAKEUP_PATH = '/activity/growth/makeup-cards/use'
+const BUDDY_INFO_PATH = '/activity/growth/buddy/info'
+const TRAVEL_STATUS_PATH = '/activity/growth/buddy/travel/status'
+const TRAVEL_CONFIG_PATH = '/activity/growth/buddy/travel/config'
+const TRAVEL_DEPART_PATH = '/activity/growth/buddy/travel/depart'
+const TRAVEL_CLAIM_PATH = '/activity/growth/buddy/travel/claim'
+export const INVITE_LINK_BASE_URL = 'https://www.workbuddy.cn/events/invite'
 export const ALREADY_CHECKED_IN_CODE = 10001
 export const DEFAULT_TIMEOUT_MS = 8000
 export class AuthRejectedError extends Error {}
@@ -79,6 +104,7 @@ export async function renewAuth(auth: AuthInfo, options: ApiRequestOptions = {})
 export interface FetchBalanceResult {
   credits: number
   formatted: string
+  plan?: PlanInfo
   packages?: CreditPackage[]
   packagesError?: string
 }
@@ -105,6 +131,20 @@ export interface DailyCheckinResult {
   message: string
 }
 
+export type ActivityStatusResult = ActivityCalendarToday
+
+export interface TravelConfigResult {
+  locations: TravelLocation[]
+}
+
+export interface TravelClaimResult {
+  status: TravelStatus | null
+  rewardType: 'credit' | 'energy' | null
+  rewardAmount: number
+  letter: TravelLetter | null
+  message: string
+}
+
 export interface ApiRequestOptions {
   fetchImpl?: typeof fetch
   timeoutMs?: number
@@ -127,34 +167,56 @@ export function buildUserAgent(platform: NodeJS.Platform = process.platform): st
   return 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/1.0.0 Chrome/120 Electron/30 Safari/537.36'
 }
 
-interface JsonPostResponse {
+interface JsonResponse {
   status: number
   ok: boolean
   body: Record<string, unknown> | null
 }
 
-async function postJson(
+type HttpMethod = 'GET' | 'POST'
+
+async function requestJson(
   auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  method: HttpMethod,
   endpointPath: string,
   options: ApiRequestOptions = {},
-  body = '{}'
-): Promise<JsonPostResponse> {
+  body?: string,
+  allowForbidden = false
+): Promise<JsonResponse> {
   const origin = `https://${sanitizeDomain(auth.domain)}`
   const url = `${origin}${endpointPath}`
   const platform = options.platform ?? process.platform
-  const response = await postRaw(url, {
+  const response = await requestRaw(method, url, {
     Authorization: `Bearer ${auth.accessToken}`,
-    'Content-Type': 'application/json',
+    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     Accept: 'application/json',
     'Accept-Language': 'zh',
     'User-Agent': buildUserAgent(platform),
     Origin: origin,
     Referer: `${origin}/`
   }, body, options)
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401 || (response.status === 403 && !allowForbidden)) {
     throw new AuthRejectedError('登录凭证已过期或无权限，请重新登录 CodeBuddy')
   }
   return response
+}
+
+function postJson(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  endpointPath: string,
+  options: ApiRequestOptions = {},
+  body = '{}',
+  allowForbidden = false
+): Promise<JsonResponse> {
+  return requestJson(auth, 'POST', endpointPath, options, body, allowForbidden)
+}
+
+function getJson(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  endpointPath: string,
+  options: ApiRequestOptions = {}
+): Promise<JsonResponse> {
+  return requestJson(auth, 'GET', endpointPath, options)
 }
 
 function parseJsonBody(raw: string): Record<string, unknown> | null {
@@ -166,14 +228,15 @@ function parseJsonBody(raw: string): Record<string, unknown> | null {
   }
 }
 
-async function fetchPost(
+async function fetchRequest(
+  method: HttpMethod,
   url: string,
   headers: Record<string, string>,
-  body: string,
+  body: string | undefined,
   fetchImpl: typeof fetch,
   options: ApiRequestOptions,
   timeoutMs: number
-): Promise<JsonPostResponse> {
+): Promise<JsonResponse> {
   const controller = new AbortController()
   let timedOut = false
   const onExternalAbort = () => controller.abort()
@@ -187,10 +250,10 @@ async function fetchPost(
   }, timeoutMs)
   try {
     const response = await fetchImpl(url, {
-      method: 'POST',
+      method,
       redirect: 'error',
       headers,
-      body,
+      ...(body !== undefined ? { body } : {}),
       signal: controller.signal
     })
     let parsed: Record<string, unknown> | null = null
@@ -210,13 +273,14 @@ async function fetchPost(
   }
 }
 
-function httpsPost(
+function httpsRequestRaw(
+  method: HttpMethod,
   url: string,
   headers: Record<string, string>,
-  body: string,
+  body: string | undefined,
   options: ApiRequestOptions,
   timeoutMs: number
-): Promise<JsonPostResponse> {
+): Promise<JsonResponse> {
   return new Promise((resolve, reject) => {
     let settled = false
     let req: ReturnType<typeof httpsRequest> | null = null
@@ -248,7 +312,7 @@ function httpsPost(
     timer = setTimeout(() => cancel(timeoutError()), timeoutMs)
     try {
       req = httpsRequest(url, {
-        method: 'POST',
+        method,
         headers: { ...headers, Connection: 'close' },
         timeout: timeoutMs
       }, response => {
@@ -271,16 +335,26 @@ function httpsPost(
   })
 }
 
+function requestRaw(
+  method: HttpMethod,
+  url: string,
+  headers: Record<string, string>,
+  body: string | undefined,
+  options: ApiRequestOptions
+): Promise<JsonResponse> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  return options.fetchImpl
+    ? fetchRequest(method, url, headers, body, options.fetchImpl, options, timeoutMs)
+    : httpsRequestRaw(method, url, headers, body, options, timeoutMs)
+}
+
 function postRaw(
   url: string,
   headers: Record<string, string>,
   body: string,
   options: ApiRequestOptions
-): Promise<JsonPostResponse> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  return options.fetchImpl
-    ? fetchPost(url, headers, body, options.fetchImpl, options, timeoutMs)
-    : httpsPost(url, headers, body, options, timeoutMs)
+): Promise<JsonResponse> {
+  return requestRaw('POST', url, headers, body, options)
 }
 
 function toFiniteNumber(value: unknown, fallback = 0): number {
@@ -394,9 +468,17 @@ export async function fetchCreditBalance(
     }
   }
 
+  const plan = resolvePlanInfo(
+    data?.SubscriptionPackageName,
+    data?.SubscriptionPackageCode,
+    packages,
+    data?.IsPaidUser
+  )
+
   return {
     credits,
     formatted: formatCredit(credits),
+    ...(plan ? { plan } : {}),
     ...(packages ? { packages } : {}),
     ...(packagesError ? { packagesError } : {})
   }
@@ -503,4 +585,513 @@ export async function submitDailyCheckin(
     streakDays,
     message: `签到成功${detail}`
   }
+}
+
+export async function fetchInviteInfo(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<AccountInvite> {
+  const now = options.now ?? Date.now
+  const res = await getJson(auth, INVITE_CODE_PATH, options)
+
+  if (!res.ok) {
+    throw new Error(`邀请链接接口返回 HTTP ${res.status}`)
+  }
+  if (!res.body) {
+    throw new Error('邀请链接接口返回了无法解析的 JSON')
+  }
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`邀请链接接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+
+  const data = asObject(res.body.data)
+  const inviteCode = typeof data?.invite_code === 'string' ? data.invite_code.trim() : ''
+  if (!inviteCode) throw new Error('邀请链接接口未返回邀请码')
+
+  const rawExpiresAt = typeof data?.expires_at === 'string' ? data.expires_at.trim() : ''
+  const expiresAt = rawExpiresAt && rawExpiresAt.toLowerCase() !== 'never' ? rawExpiresAt : null
+
+  return {
+    inviteCode,
+    inviteUrl: `${INVITE_LINK_BASE_URL}?inviteCode=${encodeURIComponent(inviteCode)}`,
+    expiresAt
+  }
+}
+
+function parseInviteRegisteredAt(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function inviteRegisteredMs(value: string | null): number {
+  if (!value) return 0
+  const normalized = value.includes('T') ? value : value.replace(' ', 'T')
+  const ms = Date.parse(normalized)
+  return Number.isFinite(ms) ? ms : 0
+}
+
+export async function fetchInviteRecords(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<InviteRecords> {
+  const now = options.now ?? Date.now
+  const res = await getJson(auth, INVITE_RECORDS_PATH, options)
+  if (!res.ok) throw new Error(`邀请记录接口返回 HTTP ${res.status}`)
+  if (!res.body) throw new Error('邀请记录接口返回了无法解析的 JSON')
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`邀请记录接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+  const data = asObject(res.body.data)
+  const friends: InviteRecord[] = []
+  if (Array.isArray(data?.friends)) {
+    for (const item of data.friends) {
+      const friend = asObject(item)
+      if (!friend) continue
+      const creditsTags: number[] = []
+      if (Array.isArray(friend.credits_tags)) {
+        for (const tag of friend.credits_tags) {
+          const num = toFiniteNumber(tag, Number.NaN)
+          if (Number.isFinite(num)) creditsTags.push(num)
+        }
+      }
+      friends.push({
+        userId: trimmedString(friend.user_id) ?? '',
+        userName: trimmedString(friend.user_name) ?? '',
+        email: trimmedString(friend.email) ?? '',
+        registeredAt: parseInviteRegisteredAt(friend.registered_at),
+        activated: friend.activated === true,
+        creditsTags,
+        grantedCredits: Math.max(0, toFiniteNumber(friend.granted_credits, 0)),
+        rewardDisplay: trimmedString(friend.reward_display) ?? '',
+        note: trimmedString(friend.note) ?? ''
+      })
+    }
+  }
+  friends.sort((left, right) => inviteRegisteredMs(right.registeredAt) - inviteRegisteredMs(left.registeredAt))
+  return {
+    friends,
+    totalInvited: Math.max(0, Math.round(toFiniteNumber(data?.total_invited, 0))),
+    totalUsed: Math.max(0, Math.round(toFiniteNumber(data?.total_used, 0))),
+    totalCredits: Math.max(0, toFiniteNumber(data?.total_credits, 0))
+  }
+}
+
+const ACTIVITY_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+
+interface ActivityHeatmapData {
+  cells: ActivityCalendarCell[]
+  today: ActivityStatusResult
+  range: ActivityCalendar['range']
+  updatedAt: string | null
+}
+
+interface ActivityStreakData {
+  streak: ActivityCalendar['streak']
+  makeupCards: ActivityCalendar['makeupCards']
+  launchDate: string | null
+  timezone: string | null
+}
+
+function parseActivityDate(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return ACTIVITY_DATE_PATTERN.test(trimmed) ? trimmed : null
+}
+
+function parseActivityToday(raw: unknown, nowMs: number): ActivityStatusResult | null {
+  const today = asObject(raw)
+  if (!today) return null
+  const date = parseActivityDate(today.date) ?? getBeijingDateString(nowMs)
+  const score = Math.max(0, toFiniteNumber(today.score, 0))
+  const statusText =
+    typeof today.status_text === 'string' && today.status_text.trim().length > 0
+      ? today.status_text.trim()
+      : null
+  return {
+    date,
+    active: today.is_active === true || score > 0,
+    score,
+    statusText
+  }
+}
+
+async function fetchActivityHeatmap(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<ActivityHeatmapData> {
+  const now = options.now ?? Date.now
+  const res = await getJson(auth, ACTIVITY_STATUS_PATH, options)
+
+  if (!res.ok) {
+    throw new Error(`活跃状态接口返回 HTTP ${res.status}`)
+  }
+  if (!res.body) {
+    throw new Error('活跃状态接口返回了无法解析的 JSON')
+  }
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`活跃状态接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+
+  const data = asObject(res.body.data)
+  const today = parseActivityToday(data?.today, now())
+  if (!today) {
+    throw new Error('活跃状态接口缺少 today 字段')
+  }
+
+  const cells: ActivityCalendarCell[] = []
+  if (Array.isArray(data?.cells)) {
+    for (const item of data.cells) {
+      const cell = asObject(item)
+      const date = parseActivityDate(cell?.date)
+      if (!cell || !date) continue
+      cells.push({
+        date,
+        score: Math.max(0, toFiniteNumber(cell.score, 0)),
+        hasNewBuddy: Boolean(cell.has_new_buddy)
+      })
+    }
+  }
+  cells.sort((left, right) => left.date.localeCompare(right.date))
+
+  const rangeObj = asObject(data?.range)
+  const startDate = parseActivityDate(rangeObj?.start_date)
+  const endDate = parseActivityDate(rangeObj?.end_date)
+  const range = startDate && endDate
+    ? { startDate, endDate, days: Math.max(0, Math.round(toFiniteNumber(rangeObj?.days, 0))) }
+    : null
+  const updatedAt =
+    typeof data?.updated_at === 'string' && data.updated_at.trim().length > 0
+      ? data.updated_at.trim()
+      : null
+
+  return { cells, today, range, updatedAt }
+}
+
+export async function fetchActivityStatus(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<ActivityStatusResult> {
+  return (await fetchActivityHeatmap(auth, options)).today
+}
+
+async function fetchActivityStreak(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<ActivityStreakData> {
+  const now = options.now ?? Date.now
+  const res = await getJson(auth, ACTIVITY_STREAK_PATH, options)
+
+  if (!res.ok) {
+    throw new Error(`连签状态接口返回 HTTP ${res.status}`)
+  }
+  if (!res.body) {
+    throw new Error('连签状态接口返回了无法解析的 JSON')
+  }
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`连签状态接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+
+  const data = asObject(res.body.data)
+  const streakObj = asObject(data?.streak)
+  const cardsObj = asObject(data?.makeup_cards)
+  const makeupDates: string[] = []
+  if (Array.isArray(streakObj?.makeup_dates)) {
+    for (const item of streakObj.makeup_dates) {
+      const date = parseActivityDate(item)
+      if (date && !makeupDates.includes(date)) makeupDates.push(date)
+    }
+  }
+  makeupDates.sort()
+
+  const nextTier =
+    typeof streakObj?.next_tier === 'string' && streakObj.next_tier.trim().length > 0
+      ? streakObj.next_tier.trim()
+      : null
+  const timezone =
+    typeof data?.timezone === 'string' && data.timezone.trim().length > 0
+      ? data.timezone.trim()
+      : null
+
+  return {
+    streak: {
+      days: Math.max(0, Math.round(toFiniteNumber(streakObj?.days, 0))),
+      monthTotalDays: Math.max(0, Math.round(toFiniteNumber(streakObj?.month_total_days, 0))),
+      nextTier,
+      nextTierRemaining: Math.max(0, Math.round(toFiniteNumber(streakObj?.next_tier_remaining, 0))),
+      makeupDates
+    },
+    makeupCards: {
+      balance: Math.max(0, Math.round(toFiniteNumber(cardsObj?.balance, 0))),
+      max: Math.max(0, Math.round(toFiniteNumber(cardsObj?.max, 4)))
+    },
+    launchDate: parseActivityDate(data?.launch_date),
+    timezone
+  }
+}
+
+export async function fetchActivityCalendar(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<ActivityCalendar> {
+  const [heatmap, streak] = await Promise.all([
+    fetchActivityHeatmap(auth, options),
+    fetchActivityStreak(auth, options)
+  ])
+  return {
+    cells: heatmap.cells,
+    today: heatmap.today,
+    range: heatmap.range,
+    updatedAt: heatmap.updatedAt,
+    streak: streak.streak,
+    makeupCards: streak.makeupCards,
+    launchDate: streak.launchDate,
+    timezone: streak.timezone
+  }
+}
+
+export async function useActivityMakeupCard(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  targetDate: string,
+  options: ApiRequestOptions = {}
+): Promise<void> {
+  const date = parseActivityDate(targetDate)
+  if (!date) throw new Error('补签日期格式无效')
+
+  const res = await postJson(
+    auth,
+    ACTIVITY_MAKEUP_PATH,
+    options,
+    JSON.stringify({ target_date: date }),
+    true
+  )
+  if (res.ok && res.body && res.body.code === 0) return
+
+  const rawMessage = typeof res.body?.msg === 'string' ? res.body.msg.trim() : ''
+  const lower = rawMessage.toLowerCase()
+  if (lower.includes('no makeup card balance')) {
+    throw new Error('补签卡不足，连签 7 / 14 / 28 天并兑换奖励可获得补签卡')
+  }
+  if (lower.includes('date is not broken')) {
+    throw new Error('该日期不是断签日，无需补签')
+  }
+  if (lower.includes('already made up') || lower.includes('already makeup')) {
+    throw new Error('该日期已补签')
+  }
+  if (lower.includes('current month') || lower.includes('historical') || lower.includes('current natural month')) {
+    throw new Error('只能补签当前自然月内的断签')
+  }
+  if (rawMessage) throw new Error(`补签失败：${rawMessage}`)
+  throw new Error(`补签接口返回 HTTP ${res.status}`)
+}
+
+function trimmedString(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function parseTravelTimestampMs(value: unknown): number | null {
+  const n = toFiniteNumber(value, 0)
+  if (!(n > 0)) return null
+  return Math.round(n >= 1e12 ? n : n * 1000)
+}
+
+function parseTravelLetter(value: unknown): TravelLetter | null {
+  const textOnly = trimmedString(value)
+  if (textOnly) return { id: null, text: textOnly, guideText: null }
+  const obj = asObject(value)
+  if (!obj) return null
+  const text = trimmedString(obj.text)
+  if (!text) return null
+  const id = toFiniteNumber(obj.id, 0)
+  return {
+    id: id > 0 ? Math.round(id) : null,
+    text,
+    guideText: trimmedString(obj.guide_text)
+  }
+}
+
+function parseTravelStatusData(raw: unknown): TravelStatus | null {
+  const data = asObject(raw)
+  if (!data) return null
+  const rawState = trimmedString(data.state)?.toLowerCase() ?? ''
+  const state: TravelStatus['state'] =
+    rawState === 'idle' || rawState === 'traveling' || rawState === 'arrived' ? rawState : 'unknown'
+  const locationObj = asObject(data.location)
+  const locationId = toFiniteNumber(locationObj?.id, 0)
+  const location = locationId > 0
+    ? {
+        id: Math.round(locationId),
+        code: trimmedString(locationObj?.code) ?? '',
+        name: trimmedString(locationObj?.name) ?? `地点 #${Math.round(locationId)}`
+      }
+    : null
+  const rawRewardType = trimmedString(data.reward_type)?.toLowerCase() ?? ''
+  const rewardType: TravelStatus['rewardType'] =
+    rawRewardType === 'credit' || rawRewardType === 'energy' ? rawRewardType : null
+  return {
+    state,
+    buddyId: Math.max(0, Math.round(toFiniteNumber(data.buddy_id, 0))),
+    recordId: Math.max(0, Math.round(toFiniteNumber(data.record_id, 0))),
+    location,
+    departAt: parseTravelTimestampMs(data.depart_at),
+    arriveAt: parseTravelTimestampMs(data.arrive_at),
+    serverNow: parseTravelTimestampMs(data.server_now),
+    letter: parseTravelLetter(data.letter),
+    useDeeplink: trimmedString(data.use_deeplink),
+    dailyLimitReached: Boolean(data.daily_limit_reached),
+    durationHours: Math.max(0, toFiniteNumber(data.duration_hours, 0)),
+    rewardCredit: Math.max(0, toFiniteNumber(data.reward_credit, 0)),
+    rewardType,
+    rewardEnergy: Math.max(0, toFiniteNumber(data.reward_energy, 0))
+  }
+}
+
+export async function fetchTravelStatus(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<TravelStatus> {
+  const now = options.now ?? Date.now
+  const res = await getJson(auth, TRAVEL_STATUS_PATH, options)
+  if (!res.ok) throw new Error(`旅行状态接口返回 HTTP ${res.status}`)
+  if (!res.body) throw new Error('旅行状态接口返回了无法解析的 JSON')
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`旅行状态接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+  const status = parseTravelStatusData(res.body.data)
+  if (!status) throw new Error('旅行状态接口缺少 data 字段')
+  return status
+}
+
+export async function fetchBuddyInfo(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<TravelBuddy | null> {
+  const now = options.now ?? Date.now
+  const res = await getJson(auth, BUDDY_INFO_PATH, options)
+  if (!res.ok) throw new Error(`Buddy 信息接口返回 HTTP ${res.status}`)
+  if (!res.body) throw new Error('Buddy 信息接口返回了无法解析的 JSON')
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`Buddy 信息接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+  const data = asObject(res.body.data)
+  const buddy = asObject(data?.buddy)
+  if (!buddy) return null
+  const name = trimmedString(buddy.name)
+  if (!name) return null
+  return {
+    instanceId: Math.max(0, Math.round(toFiniteNumber(buddy.instance_id, 0))),
+    name,
+    personality: trimmedString(buddy.personality),
+    rarity: trimmedString(buddy.rarity),
+    soulDesc: trimmedString(buddy.soul_desc)
+  }
+}
+
+export async function fetchTravelConfig(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<TravelConfigResult> {
+  const now = options.now ?? Date.now
+  const res = await getJson(auth, TRAVEL_CONFIG_PATH, options)
+  if (!res.ok) throw new Error(`旅行地点接口返回 HTTP ${res.status}`)
+  if (!res.body) throw new Error('旅行地点接口返回了无法解析的 JSON')
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`旅行地点接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+  const data = asObject(res.body.data)
+  const locations: TravelLocation[] = []
+  if (Array.isArray(data?.locations)) {
+    for (const item of data.locations) {
+      const loc = asObject(item)
+      if (!loc) continue
+      const id = toFiniteNumber(loc.id, 0)
+      if (!(id > 0)) continue
+      locations.push({
+        id: Math.round(id),
+        code: trimmedString(loc.code) ?? '',
+        name: trimmedString(loc.name) ?? `地点 #${Math.round(id)}`,
+        description: trimmedString(loc.description) ?? '',
+        durationHoursMin: Math.max(0, toFiniteNumber(loc.duration_hours_min, 0)),
+        durationHoursMax: Math.max(0, toFiniteNumber(loc.duration_hours_max, 0)),
+        rewardCreditMin: Math.max(0, toFiniteNumber(loc.reward_credit_min, 0)),
+        rewardCreditMax: Math.max(0, toFiniteNumber(loc.reward_credit_max, 0)),
+        rewardEnergyMin: Math.max(0, toFiniteNumber(loc.reward_energy_min, 0)),
+        rewardEnergyMax: Math.max(0, toFiniteNumber(loc.reward_energy_max, 0)),
+        expireAt: trimmedString(loc.expire_at),
+        sort: toFiniteNumber(loc.sort, 0)
+      })
+    }
+  }
+  locations.sort((left, right) => left.sort - right.sort || left.id - right.id)
+  return { locations }
+}
+
+export async function departTravel(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  locationId: number,
+  options: ApiRequestOptions = {}
+): Promise<TravelStatus> {
+  const id = Math.round(Number(locationId))
+  if (!Number.isFinite(id) || id <= 0) throw new Error('旅行地点无效')
+  const res = await postJson(auth, TRAVEL_DEPART_PATH, options, JSON.stringify({ location_id: id }), true)
+  if (res.ok && res.body && res.body.code === 0) {
+    const status = parseTravelStatusData(res.body.data)
+    if (status && status.state !== 'unknown') return status
+    return fetchTravelStatus(auth, options)
+  }
+  const rawMessage = trimmedString(res.body?.msg) ?? ''
+  const lower = rawMessage.toLowerCase()
+  if (res.status === 429 || lower.includes('daily limit')) throw new Error('今日已旅行过，明天再来吧')
+  if (lower.includes('no active buddy')) throw new Error('还没有领养 Buddy，无法派出旅行')
+  if (lower.includes('already traveling')) throw new Error('Buddy 已经在旅行中')
+  if (lower.includes('location not available')) throw new Error('该旅行地点当前不可用，请换一个地点')
+  if (res.status === 403 && !rawMessage) throw new AuthRejectedError('登录凭证已过期或无权限，请重新登录 CodeBuddy')
+  if (rawMessage) throw new Error(`派出旅行失败：${rawMessage}`)
+  throw new Error(`派出旅行接口返回 HTTP ${res.status}`)
+}
+
+export async function claimTravelReward(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<TravelClaimResult> {
+  const res = await postJson(auth, TRAVEL_CLAIM_PATH, options, '{}', true)
+  if (res.ok && res.body && res.body.code === 0) {
+    const data = asObject(res.body.data)
+    const status = parseTravelStatusData(data)
+    const rawType = trimmedString(data?.reward_type)?.toLowerCase() ?? ''
+    const rewardType: TravelClaimResult['rewardType'] =
+      rawType === 'credit' || rawType === 'energy' ? rawType : status?.rewardType ?? null
+    const rewardCredit = Math.max(0, toFiniteNumber(data?.reward_credit, 0) || (status?.rewardCredit ?? 0))
+    const rewardEnergy = Math.max(0, toFiniteNumber(data?.reward_energy, 0) || (status?.rewardEnergy ?? 0))
+    const rewardAmount = rewardType === 'energy' ? rewardEnergy : rewardCredit
+    const letter = parseTravelLetter(data?.letter) ?? status?.letter ?? null
+    const message = rewardAmount > 0
+      ? `旅行奖励已领取：+${formatCredit(rewardAmount)} ${rewardType === 'energy' ? '能量' : '积分'}`
+      : '旅行奖励已领取'
+    return { status, rewardType, rewardAmount, letter, message }
+  }
+  const rawMessage = trimmedString(res.body?.msg) ?? ''
+  const lower = rawMessage.toLowerCase()
+  if (lower.includes('not arrived yet')) throw new Error('Buddy 还未到达，暂时不能领取奖励')
+  if (lower.includes('no unclaimed travel')) throw new Error('没有可领取的旅行奖励')
+  if (res.status === 500 && lower.includes('grant credits failed')) throw new Error('旅行奖励发放失败，请稍后再试')
+  if (res.status === 403 && !rawMessage) throw new AuthRejectedError('登录凭证已过期或无权限，请重新登录 CodeBuddy')
+  if (rawMessage) throw new Error(`领取旅行奖励失败：${rawMessage}`)
+  throw new Error(`领取旅行奖励接口返回 HTTP ${res.status}`)
 }
