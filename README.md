@@ -51,10 +51,10 @@
 
 ```bash
 # 首次运行会展示权限清单与授权指纹（approval_required）
-orca plugin install ming-log/codebuddy-credits@v0.4.0
+orca plugin install ming-log/codebuddy-credits@v0.4.1
 
 # 确认权限无误后，带上 Orca 输出的指纹完成安装：
-orca plugin install ming-log/codebuddy-credits@v0.4.0 --approve <fingerprint>
+orca plugin install ming-log/codebuddy-credits@v0.4.1 --approve <fingerprint>
 ```
 
 ### 2. 通过 Orca 社区插件市场安装

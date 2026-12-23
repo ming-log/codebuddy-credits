@@ -91,6 +91,7 @@ input[type="text"]:focus, textarea:focus { outline: 0; border-color: color-mix(i
 .badge.current { border-color: transparent; background: var(--primary); color: var(--primary-fg); }
 .badge.group { border-color: color-mix(in srgb, var(--primary) 28%, var(--border)); background: color-mix(in srgb, var(--primary) 8%, transparent); color: color-mix(in srgb, var(--primary) 78%, var(--fg)); }
 .badge.recommended { border-color: color-mix(in srgb, var(--primary) 32%, var(--border)); background: color-mix(in srgb, var(--primary) 9%, transparent); color: var(--primary); }
+.badge.card-recommended { flex: none; align-self: flex-start; margin-left: auto; }
 .badge.checkin.checked { color: var(--primary); }
 .badge.checkin.checked::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .badge.checkin.pending { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, var(--border)); }

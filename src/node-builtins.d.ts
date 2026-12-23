@@ -36,8 +36,12 @@ declare module 'node:child_process' {
   export function execFile(
     file: string,
     args: string[],
-    options: { cwd: string; windowsHide: boolean; timeout: number; signal: AbortSignal },
-    callback: (error: (Error & { code?: string | number }) | null, stdout: string) => void
+    options: { cwd: string; windowsHide: boolean; timeout: number; signal: AbortSignal; maxBuffer?: number },
+    callback: (
+      error: (Error & { code?: string | number; killed?: boolean; signal?: string | null }) | null,
+      stdout: string,
+      stderr: string
+    ) => void
   ): unknown
 }
 

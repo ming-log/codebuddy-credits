@@ -346,6 +346,7 @@ function accountCard(account, recommendedId) {
   const originalName = account.alias && account.name && account.alias !== account.name ? `${account.name} · ` : ''
   identity.append(element('div', `${originalName}${shortId}`, 'subline'))
   head.append(identity)
+  if (recommendedId === account.id) head.append(element('span', '建议优先', 'badge recommended card-recommended'))
   card.append(head)
 
   const metrics = element('div', undefined, 'metrics')
@@ -354,7 +355,6 @@ function accountCard(account, recommendedId) {
   balanceWrap.append(element('span', '积分', 'balance-unit'))
   metrics.append(balanceWrap)
   const statuses = element('div', undefined, 'statuses')
-  if (recommendedId === account.id) statuses.append(element('span', '建议优先', 'badge recommended'))
   statuses.append(element('span', checkinLabel(account), `badge checkin ${account.checkin}`))
   if (typeof account.streakDays === 'number') {
     statuses.append(element('span', `连签 ${account.streakDays} 天`, 'badge streak'))
