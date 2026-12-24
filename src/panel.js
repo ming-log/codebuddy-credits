@@ -27,11 +27,12 @@ let accounts = []
 let busy = false
 let pending = null
 let editingId = null
-const openPackages = new Set()
+const packagePanelStates = new Map()
 const toolTabs = new Map()
 const inviteStates = new Map()
 const inviteRecordStates = new Map()
 const calendarStates = new Map()
+const lotteryStates = new Map()
 const expandedTools = new Set()
 const travelStates = new Map()
 const travelCountdowns = []
@@ -105,14 +106,6 @@ function beijingTodayString() {
   return `${year}-${padTwo(month + 1)}-${padTwo(day)}`
 }
 
-function calendarScoreLevel(score) {
-  if (!(score > 0)) return 0
-  if (score <= 10) return 1
-  if (score <= 30) return 2
-  if (score <= 60) return 3
-  return 4
-}
-
 function calendarStateFor(account) {
   let state = calendarStates.get(account.id)
   if (!state) {
@@ -128,6 +121,39 @@ function calendarStateFor(account) {
       note: null
     }
     calendarStates.set(account.id, state)
+  }
+  return state
+}
+
+function lotteryStateFor(account) {
+  let state = lotteryStates.get(account.id)
+  if (!state) {
+    state = {
+      loading: false,
+      error: null,
+      data: null,
+      page: 1,
+      drawBusy: false,
+      note: null,
+      noteError: false
+    }
+    lotteryStates.set(account.id, state)
+  }
+  return state
+}
+
+function packagePanelStateFor(account) {
+  let state = packagePanelStates.get(account.id)
+  if (!state) {
+    state = {
+      view: null,
+      packagePage: 1,
+      usagePage: 1,
+      usage: null,
+      usageLoading: false,
+      usageError: null
+    }
+    packagePanelStates.set(account.id, state)
   }
   return state
 }
@@ -160,8 +186,17 @@ function selectToolTab(account, tab) {
   if (activeToolTab(account) === tab) return
   toolTabs.set(account.id, tab)
   if (tab === 'calendar') {
-    if (!calendarStates.get(account.id)?.data) void loadCalendar(account, { resetMonth: true })
-    else render()
+    let loading = false
+    if (!calendarStates.get(account.id)?.data) {
+      void loadCalendar(account, { resetMonth: true })
+      loading = true
+    }
+    const lottery = lotteryStates.get(account.id)
+    if (!lottery?.data && !lottery?.loading) {
+      void loadLottery(account, { page: 1 })
+      loading = true
+    }
+    if (!loading) render()
     return
   }
   if (tab === 'travel') {
@@ -200,6 +235,8 @@ async function loadCalendar(account, options = {}) {
     current.data = data
     current.loading = false
     current.error = null
+    const lottery = lotteryStates.get(account.id)
+    if (!lottery?.data && !lottery?.loading) void loadLottery(account, { page: 1 })
     if (isToolTab(account.id, 'calendar')) render()
   } catch (error) {
     const current = calendarStates.get(account.id)
@@ -208,6 +245,67 @@ async function loadCalendar(account, options = {}) {
     current.error = error?.message ?? String(error)
     if (isToolTab(account.id, 'calendar')) render()
   }
+}
+
+async function loadLottery(account, { page = 1, keepNote = false } = {}) {
+  const state = lotteryStateFor(account)
+  if (state.loading) return
+  state.loading = true
+  state.error = null
+  if (!keepNote) {
+    state.note = null
+    state.noteError = false
+  }
+  if (isToolTab(account.id, 'calendar')) render()
+  try {
+    const data = await orca.plugin.request('accounts.lottery', { id: account.id, page }, { timeoutMs: 30000 })
+    const current = lotteryStates.get(account.id)
+    if (!current) return
+    current.data = data
+    current.page = data.page ?? page
+    current.loading = false
+    current.error = null
+  } catch (error) {
+    const current = lotteryStates.get(account.id)
+    if (!current) return
+    current.loading = false
+    current.error = error?.message ?? String(error)
+  }
+  if (isToolTab(account.id, 'calendar')) render()
+}
+
+async function drawLottery(account) {
+  const state = lotteryStateFor(account)
+  if (state.drawBusy) return
+  state.drawBusy = true
+  state.note = null
+  state.noteError = false
+  render()
+  try {
+    const result = await orca.plugin.request('accounts.lotteryDraw', { id: account.id }, { timeoutMs: 30000 })
+    const current = lotteryStates.get(account.id)
+    if (!current) return
+    if (result?.lottery) {
+      current.data = result.lottery
+      current.page = result.lottery.page ?? 1
+    }
+    current.note = result?.message ?? '抽奖完成'
+    current.noteError = false
+  } catch (error) {
+    const current = lotteryStates.get(account.id)
+    if (!current) return
+    current.note = error?.message ? `抽奖失败：${error.message}` : '抽奖失败'
+    current.noteError = true
+  } finally {
+    const current = lotteryStates.get(account.id)
+    if (current) current.drawBusy = false
+    render()
+  }
+}
+
+function refreshCalendarTab(account) {
+  void loadCalendar(account, { keepNote: true })
+  void loadLottery(account, { page: 1 })
 }
 
 function shiftCalendarMonth(state, delta) {
@@ -315,7 +413,7 @@ function calendarBlock(account) {
   const head = element('div', undefined, 'calendar-head')
   head.append(element('span', '活跃日历', 'calendar-title'))
   const headActions = element('div', undefined, 'calendar-actions')
-  const refresh = button('刷新', () => void loadCalendar(account, { keepNote: true }), 'btn small ghost')
+  const refresh = button('刷新', () => refreshCalendarTab(account), 'btn small ghost')
   refresh.disabled = state.loading || busy
   headActions.append(refresh)
   head.append(headActions)
@@ -391,9 +489,9 @@ function calendarBlock(account) {
   const grid = element('div', undefined, 'calendar-grid')
   const { cells } = buildCalendarCells(data, state.year, state.month)
   for (const cell of cells) {
+    const isChecked = cell.madeUp || cell.score > 0 || (cell.state === 'today' && data.today?.active === true)
     const classes = ['calendar-cell', `is-${cell.state}`]
-    const level = calendarScoreLevel(cell.score)
-    if ((cell.state === 'checked' || cell.state === 'today') && level > 0) classes.push(`level-${level}`)
+    if (isChecked && cell.state !== 'checked') classes.push('is-checked')
     if (cell.madeUp) classes.push('is-madeup')
     if (cell.canMakeup) classes.push('is-makeup-clickable')
     if (cell.canMakeup && cards.balance <= 0) classes.push('is-no-card')
@@ -422,13 +520,9 @@ function calendarBlock(account) {
 
   const legend = element('div', undefined, 'calendar-legend')
   const legendItems = element('div', undefined, 'calendar-legend-items')
-  const scale = element('span', undefined, 'calendar-legend-scale')
-  for (let level = 1; level <= 4; level += 1) {
-    scale.append(element('span', undefined, `calendar-swatch level-${level}`))
-  }
-  legendItems.append(scale, element('span', '已打卡'))
-  legendItems.append(element('span', '未打卡（可补签）', 'calendar-legend-broken'))
-  legendItems.append(element('span', '已补签', 'calendar-legend-madeup'))
+  legendItems.append(element('span', '已打卡', 'calendar-legend-checked'))
+  legendItems.append(element('span', '未打卡', 'calendar-legend-empty'))
+  legendItems.append(element('span', '虚线可补签', 'calendar-legend-hint'))
   legend.append(legendItems)
   panel.append(legend)
 
@@ -453,11 +547,89 @@ function calendarBlock(account) {
   if (!isCurrentMonth) {
     panel.append(element('div', '历史月份仅可查看，补签仅支持当前自然月内的断签。', 'calendar-footer'))
   } else if (cards.balance > 0) {
-    panel.append(element('div', '点击灰色断签日期使用 1 张补签卡；补签后连签会重新计算。', 'calendar-footer'))
+    panel.append(element('div', '点击虚线断签日期使用 1 张补签卡；补签后连签会重新计算。', 'calendar-footer'))
   } else {
     panel.append(element('div', `补签卡 ${cards.balance}/${cards.max}：连签 7 / 14 / 28 天并兑换奖励可获得，仅可补签当前自然月断签。`, 'calendar-footer'))
   }
+  panel.append(lotteryBlock(account))
   return panel
+}
+
+function lotteryDrawStatusLabel(draw) {
+  if (draw.prizeType === 'credit') return '积分已发放'
+  if (draw.prizeType === 'physical') return draw.status === 'claimed' ? '已填写领奖信息' : '待填写地址'
+  return ''
+}
+
+function lotteryBlock(account) {
+  const state = lotteryStateFor(account)
+  const data = state.data
+  const block = element('div', undefined, 'calendar-lottery')
+  const head = element('div', undefined, 'lottery-head')
+  const titleWrap = element('div', undefined, 'lottery-title-wrap')
+  titleWrap.append(element('span', '连登抽奖', 'lottery-title'))
+  if (data) {
+    titleWrap.append(element('span', `抽奖卡 ${data.chances}`, `badge lottery-chances${data.chances > 0 ? ' has' : ''}`))
+  }
+  head.append(titleWrap)
+  if (data) {
+    const drawBtn = button(state.drawBusy ? '抽奖中…' : '抽奖', () => void drawLottery(account), 'btn small primary')
+    drawBtn.disabled = busy || state.loading || state.drawBusy || data.enabled === false || data.chances <= 0
+    if (data.chances <= 0) drawBtn.title = '抽奖卡不足，兑换连登奖励可获得抽奖次数'
+    head.append(drawBtn)
+  }
+  block.append(head)
+
+  if (state.loading && !data) {
+    block.append(element('div', '正在读取连登抽奖…', 'lottery-empty'))
+    return block
+  }
+  if (state.error && !data) {
+    const row = element('div', undefined, 'lottery-error-row')
+    row.append(element('span', `抽奖信息加载失败：${state.error}`, 'lottery-empty is-error'))
+    const retry = button('重试', () => void loadLottery(account, { page: 1, keepNote: true }), 'btn small ghost')
+    retry.disabled = busy || state.loading
+    row.append(retry)
+    block.append(row)
+    return block
+  }
+  if (!data) return block
+
+  if (data.enabled === false) block.append(element('div', '抽奖活动当前未开启', 'lottery-hint'))
+  else if (data.chances <= 0) block.append(element('div', '兑换连登奖励可获得抽奖次数', 'lottery-hint'))
+  if (state.note) block.append(element('div', state.note, `lottery-note${state.noteError ? ' is-error' : ''}`))
+
+  const historyHead = element('div', undefined, 'lottery-history-head')
+  historyHead.append(element('span', '中奖记录', 'lottery-history-title'))
+  historyHead.append(element('span', `共 ${data.total ?? 0} 条`, 'lottery-history-count'))
+  block.append(historyHead)
+  const draws = (data.draws ?? []).slice(0, data.pageSize || 5)
+  if (!draws.length) {
+    block.append(element('div', '暂无中奖记录', 'lottery-empty'))
+  } else {
+    const list = element('ul', undefined, 'lottery-history-list')
+    for (const draw of draws) {
+      const item = element('li', undefined, 'lottery-history-item')
+      const main = element('div', undefined, 'lottery-history-main')
+      main.append(element('span', draw.prizeName, 'lottery-prize-name'))
+      const time = typeof draw.drawAt === 'number' ? formatDateTime(draw.drawAt) : draw.drawAtText
+      const metaParts = [lotteryDrawStatusLabel(draw), time].filter(Boolean)
+      if (metaParts.length) main.append(element('span', metaParts.join(' · '), 'lottery-history-meta'))
+      item.append(main)
+      list.append(item)
+    }
+    block.append(list)
+    const pager = listPager({
+      page: data.page ?? state.page,
+      total: data.total ?? draws.length,
+      pageSize: data.pageSize || 5,
+      disabled: state.loading,
+      onPage: next => void loadLottery(account, { page: next, keepNote: true })
+    })
+    if (pager) block.append(pager)
+  }
+  block.append(element('div', '抽奖次数每日刷新，奖励以实际到账为准。', 'lottery-footer'))
+  return block
 }
 
 function beijingDateString(ms) {
@@ -780,35 +952,175 @@ function packageListElement(packages) {
   return list
 }
 
+function listPager({ page, total, pageSize, onPage, disabled = false }) {
+  const pages = Math.max(1, Math.ceil(total / pageSize))
+  if (pages <= 1) return null
+  const safePage = Math.min(Math.max(1, page), pages)
+  const pager = element('div', undefined, 'list-pager')
+  pager.append(element('span', `第 ${safePage} / ${pages} 页 · 共 ${total} 条`, 'list-pager-info'))
+  const actions = element('div', undefined, 'list-pager-actions')
+  const prev = button('上一页', () => onPage(safePage - 1), 'btn small ghost')
+  prev.disabled = disabled || busy || safePage <= 1
+  const next = button('下一页', () => onPage(safePage + 1), 'btn small ghost')
+  next.disabled = disabled || busy || safePage >= pages
+  actions.append(prev, next)
+  pager.append(actions)
+  return pager
+}
+
+async function loadUsage(account, page = 1) {
+  const state = packagePanelStateFor(account)
+  if (state.usageLoading) return
+  state.usagePage = page
+  state.usageLoading = true
+  state.usageError = null
+  render()
+  try {
+    const data = await orca.plugin.request('accounts.usage', { id: account.id, page }, { timeoutMs: 30000 })
+    const current = packagePanelStates.get(account.id)
+    if (!current) return
+    current.usage = data
+    current.usagePage = data.page ?? page
+    current.usageLoading = false
+    current.usageError = null
+  } catch (error) {
+    const current = packagePanelStates.get(account.id)
+    if (!current) return
+    current.usageLoading = false
+    current.usageError = error?.message ?? String(error)
+  }
+  if (packagePanelStates.get(account.id)?.view === 'usage') render()
+}
+
+function packageListPanel(packages, state) {
+  if (!packages.length) return element('div', '暂无有效积分套餐', 'package-empty')
+  const pageSize = 5
+  const pages = Math.max(1, Math.ceil(packages.length / pageSize))
+  const page = Math.min(Math.max(1, state.packagePage), pages)
+  state.packagePage = page
+  const panel = element('div', undefined, 'package-panel')
+  panel.append(packageListElement(packages.slice((page - 1) * pageSize, page * pageSize)))
+  const pager = listPager({
+    page,
+    total: packages.length,
+    pageSize,
+    onPage: next => {
+      state.packagePage = next
+      render()
+    }
+  })
+  if (pager) panel.append(pager)
+  return panel
+}
+
+function usageListElement(items) {
+  const list = element('ul', undefined, 'usage-list')
+  for (const item of items) {
+    const row = element('li', undefined, 'usage-item')
+    const main = element('div', undefined, 'usage-main')
+    const titleText = item.input || item.agentPurpose || '请求消耗'
+    const title = element('span', titleText, 'usage-title')
+    title.title = titleText
+    main.append(title)
+    const time = typeof item.requestTime === 'number' ? formatDateTime(item.requestTime) : item.requestTimeText
+    const meta = [item.model, item.client, time].filter(Boolean).join(' · ')
+    if (meta) main.append(element('span', meta, 'usage-meta'))
+    row.append(main)
+    row.append(element('span', item.credit > 0 ? `-${formatNumber(item.credit)}` : '0', 'usage-credit'))
+    list.append(row)
+  }
+  return list
+}
+
+function usagePanel(account, state) {
+  const panel = element('div', undefined, 'package-panel usage-panel')
+  if (state.usageLoading) {
+    panel.append(element('div', '正在加载消耗明细…', 'usage-empty'))
+    return panel
+  }
+  if (state.usageError) {
+    const row = element('div', undefined, 'usage-error-row')
+    row.append(element('span', `消耗明细加载失败：${state.usageError}`, 'usage-empty is-error'))
+    const retry = button('重试', () => void loadUsage(account, state.usagePage || 1), 'btn small ghost')
+    retry.disabled = busy || state.usageLoading
+    row.append(retry)
+    panel.append(row)
+    return panel
+  }
+  const data = state.usage
+  if (!data) {
+    panel.append(element('div', '暂无消耗明细', 'usage-empty'))
+    return panel
+  }
+  if (!data.items?.length) {
+    panel.append(element('div', '该时间范围内暂无消耗明细', 'usage-empty'))
+  } else {
+    panel.append(usageListElement(data.items))
+    const pager = listPager({
+      page: data.page ?? state.usagePage,
+      total: data.total ?? data.items.length,
+      pageSize: data.pageSize || 5,
+      onPage: next => void loadUsage(account, next)
+    })
+    if (pager) panel.append(pager)
+  }
+  panel.append(element('div', `统计区间 ${data.startDate} ~ ${data.endDate}`, 'usage-note'))
+  return panel
+}
+
 function packageDetails(account) {
   const packages = account.packages ?? []
-  if (!packages.length) return null
-  const details = element('details', undefined, 'packages')
-  details.open = openPackages.has(account.id)
-  details.addEventListener('toggle', () => {
-    if (details.open) openPackages.add(account.id)
-    else openPackages.delete(account.id)
-  })
-  const summary = element('summary')
-  const main = element('div', undefined, 'package-summary-main')
-  main.append(element('span', '积分套餐'))
-  main.append(element('span', String(packages.length), 'count'))
-  const side = element('div', undefined, 'package-summary-side')
-  const days = daysLeft(account.earliestExpiresAt)
-  if (typeof account.earliestExpiresAt === 'number') {
-    side.append(element('span', '最近到期'))
-    const tone = days !== null && days <= 3 ? 'urgent' : days !== null && days <= 7 ? 'soon' : ''
-    const hint = days === null
-      ? formatDate(account.earliestExpiresAt)
-      : `${formatDate(account.earliestExpiresAt)} · ${days} 天`
-    side.append(element('span', hint, `package-hint ${tone}`))
-  } else {
-    side.append(element('span', '长期有效', 'package-hint'))
+  if (!packages.length && account.credits === null) return null
+  const state = packagePanelStateFor(account)
+  const section = element('div', undefined, 'packages package-browser')
+  const toolbar = element('div', undefined, 'package-toolbar')
+  const tabs = element('div', undefined, 'package-tabs')
+  tabs.setAttribute('role', 'tablist')
+  const toggleView = view => {
+    const current = packagePanelStateFor(account)
+    const next = current.view === view ? null : view
+    current.view = next
+    if (next === 'usage' && !current.usage && !current.usageLoading) {
+      void loadUsage(account, 1)
+      return
+    }
+    render()
   }
-  side.append(element('span', '▾', 'chevron'))
-  summary.append(main, side)
-  details.append(summary, packageListElement(packages))
-  return details
+  const makeTab = (label, view, count) => {
+    const tab = element('button', undefined, `package-tab${state.view === view ? ' is-active' : ''}`)
+    tab.type = 'button'
+    tab.disabled = busy
+    tab.setAttribute('role', 'tab')
+    tab.setAttribute('aria-selected', state.view === view ? 'true' : 'false')
+    tab.append(document.createTextNode(label))
+    if (typeof count === 'number') tab.append(element('span', String(count), 'count'))
+    tab.addEventListener('click', () => toggleView(view))
+    return tab
+  }
+  tabs.append(
+    makeTab('积分套餐', 'packages', packages.length),
+    makeTab('消耗明细', 'usage', typeof state.usage?.total === 'number' ? state.usage.total : undefined)
+  )
+  toolbar.append(tabs)
+  if (packages.length > 0) {
+    const side = element('div', undefined, 'package-summary-side')
+    const days = daysLeft(account.earliestExpiresAt)
+    if (typeof account.earliestExpiresAt === 'number') {
+      side.append(element('span', '最近到期'))
+      const tone = days !== null && days <= 3 ? 'urgent' : days !== null && days <= 7 ? 'soon' : ''
+      const hint = days === null
+        ? formatDate(account.earliestExpiresAt)
+        : `${formatDate(account.earliestExpiresAt)} · ${days} 天`
+      side.append(element('span', hint, `package-hint ${tone}`))
+    } else {
+      side.append(element('span', '长期有效', 'package-hint'))
+    }
+    toolbar.append(side)
+  }
+  section.append(toolbar)
+  if (state.view === 'packages') section.append(packageListPanel(packages, state))
+  else if (state.view === 'usage') section.append(usagePanel(account, state))
+  return section
 }
 
 function compareExpiry(left, right) {
@@ -1279,6 +1591,7 @@ function accountCard(account, recommendedId) {
       expandedTools.delete(account.id)
       toolTabs.delete(account.id)
       calendarStates.delete(account.id)
+      lotteryStates.delete(account.id)
       travelStates.delete(account.id)
       inviteStates.delete(account.id)
       inviteRecordStates.delete(account.id)
@@ -1288,7 +1601,10 @@ function accountCard(account, recommendedId) {
       const preferred = account.travel === 'traveling' || account.travel === 'arrived' ? 'travel' : 'calendar'
       const tab = tabs.some(item => item.key === preferred) ? preferred : tabs[0]?.key
       if (tab) toolTabs.set(account.id, tab)
-      if (tab === 'calendar') void loadCalendar(account, { resetMonth: true })
+      if (tab === 'calendar') {
+        void loadCalendar(account, { resetMonth: true })
+        void loadLottery(account, { page: 1 })
+      }
       else if (tab === 'travel') void loadTravel(account)
     }
     render()
@@ -1332,8 +1648,11 @@ function render() {
   accountList.replaceChildren()
   travelCountdowns.length = 0
   const knownIds = new Set(accounts.map(account => account.id))
-  for (const id of [...openPackages]) {
-    if (!knownIds.has(id)) openPackages.delete(id)
+  for (const id of [...packagePanelStates.keys()]) {
+    if (!knownIds.has(id)) packagePanelStates.delete(id)
+  }
+  for (const id of [...lotteryStates.keys()]) {
+    if (!knownIds.has(id)) lotteryStates.delete(id)
   }
   for (const id of [...toolTabs.keys()]) {
     if (!knownIds.has(id)) {

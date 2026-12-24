@@ -102,6 +102,57 @@ export type ActivityCalendar = {
   timezone: string | null
 }
 
+export type ActivityLotteryDrawStatus = 'credit_granted' | 'pending' | 'claimed' | null
+
+export type ActivityLotteryDraw = {
+  uuid: string
+  prizeName: string
+  prizeType: 'credit' | 'physical' | 'unknown'
+  creditAmount: number
+  drawAt: number | null
+  drawAtText: string | null
+  status: ActivityLotteryDrawStatus
+  rewardId: number | null
+}
+
+export type ActivityLottery = {
+  enabled: boolean | null
+  chances: number
+  draws: ActivityLotteryDraw[]
+  total: number
+  page: number
+  pageSize: number
+}
+
+export type ActivityLotteryDrawResult = {
+  prizeName: string
+  prizeType: 'credit' | 'physical' | 'unknown'
+  creditAmount: number
+  message: string
+}
+
+export type CreditUsageRecord = {
+  requestId: string
+  credit: number
+  model: string
+  client: string
+  requestTime: number | null
+  requestTimeText: string | null
+  input: string
+  appType: string
+  agentPurpose: string
+  subscribeType: string
+}
+
+export type CreditUsagePage = {
+  items: CreditUsageRecord[]
+  total: number
+  page: number
+  pageSize: number
+  startDate: string
+  endDate: string
+}
+
 export type TravelLocation = {
   id: number
   code: string
@@ -164,6 +215,9 @@ declare module 'orca' {
     'accounts.inviteRecords': { input: { id: string }; output: InviteRecords }
     'accounts.calendar': { input: { id: string }; output: ActivityCalendar }
     'accounts.makeup': { input: { id: string; date: string }; output: { calendar: ActivityCalendar | null; message: string } }
+    'accounts.lottery': { input: { id: string; page?: number }; output: ActivityLottery }
+    'accounts.lotteryDraw': { input: { id: string }; output: { message: string; lottery: ActivityLottery | null } }
+    'accounts.usage': { input: { id: string; page?: number }; output: CreditUsagePage }
     'accounts.travel': { input: { id: string }; output: TravelView }
     'accounts.export': { input: { id: string }; output: { fileName: string; data: string } }
     'accounts.exportAll': { input: Record<string, never>; output: { fileName: string; data: string } }

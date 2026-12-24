@@ -1,7 +1,8 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
   AuthRejectedError, canRenewAuth, claimTravelReward, departTravel, fetchActivityCalendar, fetchActivityStatus,
-  fetchBuddyInfo, fetchCheckinStatus, fetchCreditBalance, fetchInviteInfo, fetchInviteRecords, fetchTravelConfig, fetchTravelStatus,
+  fetchActivityLottery, drawActivityLottery, fetchBuddyInfo, fetchCheckinStatus, fetchCreditBalance, fetchCreditUsage,
+  fetchInviteInfo, fetchInviteRecords, fetchTravelConfig, fetchTravelStatus,
   renewAuth, shouldRenewAuth, submitDailyCheckin, useActivityMakeupCard, type ActivityStatusResult,
   type ApiRequestOptions, type CheckinStatusResult, type DailyCheckinResult, type FetchBalanceOptions,
   type FetchBalanceResult, type TravelClaimResult, type TravelConfigResult
@@ -13,7 +14,7 @@ import { openAccountsPanel } from './open-panel.ts'
 import { parseStoredCreditPackages, resolvePlanInfo, summarizeCreditPackages, type CreditPackage } from './packages.ts'
 import type {
   AccountAction, AccountInvite, AccountMetaInput, AccountSnapshot, AccountView, ActivityCalendar,
-  InviteRecords, TravelBuddy, TravelLocation, TravelStatus, TravelView
+  ActivityLottery, ActivityLotteryDrawResult, CreditUsagePage, InviteRecords, TravelBuddy, TravelLocation, TravelStatus, TravelView
 } from './protocol.ts'
 import {
   buildTooltip, CHECKIN_COMMAND_ID,
@@ -25,11 +26,15 @@ import {
 
 const ERROR_COOLDOWN_MS = 10 * 60 * 1000
 const ACTIVITY_RECHECK_FIRST_MS = 60 * 1000
+const ACTIVITY_RETRIGGER_COOLDOWN_MS = 5 * 60 * 1000
+const ACTIVITY_MAX_TRIGGER_ATTEMPTS = 4
 const TRAVEL_ARRIVE_BUFFER_MS = 15 * 1000
 const TRAVEL_RECHECK_MS = 60 * 1000
 const TRAVEL_NO_BUDDY_COOLDOWN_MS = 10 * 60 * 1000
 const ACCOUNT_STATE_KEY = 'accountStates'
 const PACKAGE_DETAIL_REFRESH_MS = 30 * 60 * 1000
+const LOTTERY_PAGE_SIZE = 5
+const USAGE_PAGE_SIZE = 5
 
 export interface RuntimeDeps {
   readAuth: (options?: ReadAuthOptions) => Promise<AuthInfo>
@@ -39,7 +44,10 @@ export interface RuntimeDeps {
   fetchActivityStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<ActivityStatusResult>
   triggerActivityChat: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<void>
   fetchActivityCalendar: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<ActivityCalendar>
+  fetchActivityLottery: (auth: AuthInfo, page: number, pageSize: number, options?: ApiRequestOptions) => Promise<ActivityLottery>
+  drawActivityLottery: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<ActivityLotteryDrawResult>
   useActivityMakeupCard: (auth: AuthInfo, targetDate: string, options?: ApiRequestOptions) => Promise<void>
+  fetchCreditUsage: (auth: AuthInfo, page: number, pageSize: number, options?: ApiRequestOptions) => Promise<CreditUsagePage>
   fetchTravelStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<TravelStatus>
   fetchBuddyInfo: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<TravelBuddy | null>
   fetchTravelConfig: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<TravelConfigResult>
@@ -67,7 +75,10 @@ const DEFAULT_RUNTIME_DEPS: RuntimeDeps = {
   fetchActivityStatus,
   triggerActivityChat,
   fetchActivityCalendar,
+  fetchActivityLottery,
+  drawActivityLottery,
   useActivityMakeupCard,
+  fetchCreditUsage,
   fetchTravelStatus,
   fetchBuddyInfo,
   fetchTravelConfig,
@@ -474,19 +485,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const activityAccount = async (state: AccountState, manual: boolean): Promise<string> => {
     const auth = state.auth
     if (!auth) return '账号凭证不可用'
-    const today = getBeijingDateString(deps.now())
+    const startedAt = deps.now()
+    const today = getBeijingDateString(startedAt)
     const cached = state.activity?.date === today ? state.activity : null
     if (!manual) {
-      if (state.nextActivityAttempt > deps.now()) return '今日活跃状态已更新'
+      if (state.nextActivityAttempt > startedAt) return '今日活跃状态已更新'
       if (cached?.active) return '今日已活跃'
     }
     try {
       const status = await deps.fetchActivityStatus(auth, requestOptions)
+      const checkedAt = deps.now()
+      if (status.date !== today) {
+        if (!manual) state.nextActivityAttempt = checkedAt + ACTIVITY_RECHECK_FIRST_MS
+        state.activityError = null
+        return `服务端活跃日期为 ${status.date}，等待切换至 ${today}`
+      }
+      const carried = {
+        ...(cached?.triggerAttempts !== undefined ? { triggerAttempts: cached.triggerAttempts } : {}),
+        ...(cached?.lastTriggerAt !== undefined ? { lastTriggerAt: cached.lastTriggerAt } : {})
+      }
       if (status.active) {
         state.activity = {
           date: today, active: true, triggered: cached?.triggered ?? false,
+          ...carried,
           ...(status.score > 0 ? { score: status.score } : {}),
-          updatedAt: deps.now()
+          updatedAt: checkedAt
         }
         state.activityError = null
         state.nextActivityAttempt = 0
@@ -496,34 +519,54 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!manual && !config.autoActivity) {
         state.activity = {
           date: today, active: false, triggered: cached?.triggered ?? false,
+          ...carried,
           ...(status.score > 0 ? { score: status.score } : {}),
-          updatedAt: deps.now()
+          updatedAt: checkedAt
         }
         state.activityError = null
         state.nextActivityAttempt = 0
         state.activityRecheckDelay = 0
         return '今日未活跃'
       }
+      const attempts = cached?.triggerAttempts ?? (cached?.triggered ? 1 : 0)
+      const lastTriggerAt = cached?.lastTriggerAt ?? 0
       if (!manual && cached?.triggered) {
-        const previousDelay = state.activityRecheckDelay > 0 ? state.activityRecheckDelay : ACTIVITY_RECHECK_FIRST_MS
-        state.activityRecheckDelay = Math.min(previousDelay * 2, ERROR_COOLDOWN_MS)
-        state.activity = {
-          date: today, active: false, triggered: true,
-          ...(cached.score !== undefined ? { score: cached.score } : {}),
-          updatedAt: deps.now()
+        const retryAllowed = attempts < ACTIVITY_MAX_TRIGGER_ATTEMPTS &&
+          (lastTriggerAt === 0 || checkedAt - lastTriggerAt >= ACTIVITY_RETRIGGER_COOLDOWN_MS)
+        if (!retryAllowed) {
+          const previousDelay = state.activityRecheckDelay > 0 ? state.activityRecheckDelay : ACTIVITY_RECHECK_FIRST_MS
+          state.activityRecheckDelay = Math.min(previousDelay * 2, ERROR_COOLDOWN_MS)
+          let nextAttempt = checkedAt + state.activityRecheckDelay
+          if (attempts < ACTIVITY_MAX_TRIGGER_ATTEMPTS && lastTriggerAt > 0) {
+            const retryAt = lastTriggerAt + ACTIVITY_RETRIGGER_COOLDOWN_MS
+            if (retryAt > checkedAt && retryAt < nextAttempt) nextAttempt = retryAt
+          }
+          state.activity = {
+            date: today, active: false, triggered: true,
+            ...(cached.score !== undefined ? { score: cached.score } : {}),
+            ...carried,
+            updatedAt: checkedAt
+          }
+          state.activityError = null
+          state.nextActivityAttempt = nextAttempt
+          return attempts < ACTIVITY_MAX_TRIGGER_ATTEMPTS
+            ? '今日已发送活跃对话，等待重试'
+            : '今日活跃对话已达重试上限，等待状态更新'
         }
-        state.activityError = null
-        state.nextActivityAttempt = deps.now() + state.activityRecheckDelay
-        return '今日已发送活跃对话，等待状态更新'
       }
       if (disposed) return '今日未活跃'
       await deps.triggerActivityChat(auth, requestOptions)
+      const triggeredAt = deps.now()
+      const nextAttempts = attempts + 1
+      const triggerMeta = { triggerAttempts: nextAttempts, lastTriggerAt: triggeredAt }
+      if (nextAttempts > 1) orca.log(`活跃对话未生效，已发起第 ${nextAttempts} 次尝试`)
       let confirmed = status
       try {
         confirmed = await deps.fetchActivityStatus(auth, requestOptions)
       } catch (error) {
         state.activity = {
           date: today, active: false, triggered: true,
+          ...triggerMeta,
           ...(status.score > 0 ? { score: status.score } : {}),
           updatedAt: deps.now()
         }
@@ -533,15 +576,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         orca.log(`活跃状态确认失败，稍后重试: ${safeError(error, auth)}`)
         return '已触发活跃对话，等待状态更新'
       }
+      const confirmedActive = confirmed.date === today && confirmed.active
+      const confirmedAt = deps.now()
       state.activity = {
-        date: today, active: confirmed.active, triggered: true,
+        date: today, active: confirmedActive, triggered: true,
+        ...triggerMeta,
         ...(confirmed.score > 0 ? { score: confirmed.score } : {}),
-        updatedAt: deps.now()
+        updatedAt: confirmedAt
       }
       state.activityError = null
-      state.activityRecheckDelay = confirmed.active ? 0 : ACTIVITY_RECHECK_FIRST_MS
-      state.nextActivityAttempt = confirmed.active ? 0 : deps.now() + state.activityRecheckDelay
-      return confirmed.active ? '今日活跃已点亮' : '已触发活跃对话，等待状态更新'
+      state.activityRecheckDelay = confirmedActive ? 0 : ACTIVITY_RECHECK_FIRST_MS
+      state.nextActivityAttempt = confirmedActive ? 0 : confirmedAt + state.activityRecheckDelay
+      return confirmedActive ? '今日活跃已点亮' : '已触发活跃对话，等待状态更新'
     } catch (error) {
       state.activityError = safeError(error, auth)
       state.nextActivityAttempt = deps.now() + ERROR_COOLDOWN_MS
@@ -996,6 +1042,54 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
       try {
         return await deps.fetchActivityCalendar(state.auth, requestOptions)
+      } catch (error) {
+        throw new Error(safeError(error, state.auth))
+      }
+    }),
+    orca.panels.handle('accounts.lottery', async input => {
+      if (!input || typeof input.id !== 'string') throw new Error('请选择账号')
+      const state = states.get(input.id)
+      if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+      const page = typeof input.page === 'number' && Number.isFinite(input.page)
+        ? Math.max(1, Math.floor(input.page))
+        : 1
+      try {
+        return await deps.fetchActivityLottery(state.auth, page, LOTTERY_PAGE_SIZE, requestOptions)
+      } catch (error) {
+        throw new Error(safeError(error, state.auth))
+      }
+    }),
+    orca.panels.handle('accounts.lotteryDraw', async input => {
+      if (!input || typeof input.id !== 'string') throw new Error('请选择账号')
+      try {
+        return await enqueue(async () => {
+          await scanAccounts()
+          const state = states.get(input.id)
+          if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+          const result = await deps.drawActivityLottery(state.auth, requestOptions)
+          if (result.prizeType === 'credit' || result.creditAmount > 0) await refreshBalance(state, true)
+          let lottery: ActivityLottery | null = null
+          try {
+            lottery = await deps.fetchActivityLottery(state.auth, 1, LOTTERY_PAGE_SIZE, requestOptions)
+          } catch (error) {
+            orca.log(`抽奖后刷新记录失败: ${safeError(error, state.auth)}`)
+          }
+          message = result.message
+          return { message: result.message, lottery }
+        })
+      } catch (error) {
+        throw new Error(safeError(error, states.get(input.id)?.auth))
+      }
+    }),
+    orca.panels.handle('accounts.usage', async input => {
+      if (!input || typeof input.id !== 'string') throw new Error('请选择账号')
+      const state = states.get(input.id)
+      if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+      const page = typeof input.page === 'number' && Number.isFinite(input.page)
+        ? Math.max(1, Math.floor(input.page))
+        : 1
+      try {
+        return await deps.fetchCreditUsage(state.auth, page, USAGE_PAGE_SIZE, requestOptions)
       } catch (error) {
         throw new Error(safeError(error, state.auth))
       }

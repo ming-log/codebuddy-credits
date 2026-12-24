@@ -45,6 +45,10 @@ export interface ActivityCache {
   active: boolean
   triggered: boolean
   score?: number
+  /** Number of activity chat attempts made for this date */
+  triggerAttempts?: number
+  /** Timestamp of the latest activity chat attempt */
+  lastTriggerAt?: number
   updatedAt: number
 }
 
@@ -229,12 +233,26 @@ export function parseActivityCache(raw: unknown): ActivityCache | null {
     typeof candidate.score === 'number' && Number.isFinite(candidate.score)
       ? candidate.score
       : undefined
+  const triggerAttempts =
+    typeof candidate.triggerAttempts === 'number' &&
+    Number.isFinite(candidate.triggerAttempts) &&
+    candidate.triggerAttempts >= 0
+      ? Math.floor(candidate.triggerAttempts)
+      : undefined
+  const lastTriggerAt =
+    typeof candidate.lastTriggerAt === 'number' &&
+    Number.isFinite(candidate.lastTriggerAt) &&
+    candidate.lastTriggerAt >= 0
+      ? candidate.lastTriggerAt
+      : undefined
 
   return {
     date: candidate.date,
     active: candidate.active,
     triggered: candidate.triggered,
     ...(score !== undefined ? { score } : {}),
+    ...(triggerAttempts !== undefined ? { triggerAttempts } : {}),
+    ...(lastTriggerAt !== undefined ? { lastTriggerAt } : {}),
     updatedAt: candidate.updatedAt
   }
 }

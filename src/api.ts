@@ -1,10 +1,12 @@
 import { DEFAULT_DOMAIN, parseAuthSession, sanitizeDomain, type AuthInfo } from './auth.ts'
 import { formatCredit, getBeijingDateString } from './config.ts'
+import { randomUUID } from 'node:crypto'
 import { request as httpsRequest } from 'node:https'
 import {
   FREE_PACKAGE_CODES,
   PAID_PACKAGE_CODES,
   parseCreditPackageResponse,
+  parseTimestamp,
   resolvePlanInfo,
   summarizeCreditPackages,
   type CreditPackage,
@@ -15,6 +17,12 @@ import type {
   ActivityCalendar,
   ActivityCalendarCell,
   ActivityCalendarToday,
+  ActivityLottery,
+  ActivityLotteryDraw,
+  ActivityLotteryDrawResult,
+  ActivityLotteryDrawStatus,
+  CreditUsagePage,
+  CreditUsageRecord,
   InviteRecord,
   InviteRecords,
   TravelBuddy,
@@ -33,6 +41,13 @@ const INVITE_RECORDS_PATH = '/activity/workbuddy/invitation/v2/invite-records'
 const ACTIVITY_STATUS_PATH = '/activity/growth/heatmap'
 const ACTIVITY_STREAK_PATH = '/activity/growth/streak'
 const ACTIVITY_MAKEUP_PATH = '/activity/growth/makeup-cards/use'
+const ACTIVITY_LOTTERY_SUMMARY_PATH = '/activity/growth/lottery/summary'
+const ACTIVITY_LOTTERY_DRAWS_PATH = '/activity/growth/lottery/draws'
+const ACTIVITY_LOTTERY_REWARDS_PATH = '/activity/growth/lottery/rewards'
+const ACTIVITY_LOTTERY_DRAW_PATH = '/activity/growth/lottery/draw'
+const CREDIT_USAGE_PATH = '/billing/meter/get-user-request-usage'
+const CREDIT_USAGE_DAYS = 30
+const LOTTERY_PAGE_SIZE = 5
 const BUDDY_INFO_PATH = '/activity/growth/buddy/info'
 const TRAVEL_STATUS_PATH = '/activity/growth/buddy/travel/status'
 const TRAVEL_CONFIG_PATH = '/activity/growth/buddy/travel/config'
@@ -181,7 +196,8 @@ async function requestJson(
   endpointPath: string,
   options: ApiRequestOptions = {},
   body?: string,
-  allowForbidden = false
+  allowForbidden = false,
+  extraHeaders: Record<string, string> = {}
 ): Promise<JsonResponse> {
   const origin = `https://${sanitizeDomain(auth.domain)}`
   const url = `${origin}${endpointPath}`
@@ -193,7 +209,8 @@ async function requestJson(
     'Accept-Language': 'zh',
     'User-Agent': buildUserAgent(platform),
     Origin: origin,
-    Referer: `${origin}/`
+    Referer: `${origin}/`,
+    ...extraHeaders
   }, body, options)
   if (response.status === 401 || (response.status === 403 && !allowForbidden)) {
     throw new AuthRejectedError('登录凭证已过期或无权限，请重新登录 CodeBuddy')
@@ -206,9 +223,10 @@ function postJson(
   endpointPath: string,
   options: ApiRequestOptions = {},
   body = '{}',
-  allowForbidden = false
+  allowForbidden = false,
+  extraHeaders: Record<string, string> = {}
 ): Promise<JsonResponse> {
-  return requestJson(auth, 'POST', endpointPath, options, body, allowForbidden)
+  return requestJson(auth, 'POST', endpointPath, options, body, allowForbidden, extraHeaders)
 }
 
 function getJson(
@@ -855,6 +873,237 @@ export async function fetchActivityCalendar(
     makeupCards: streak.makeupCards,
     launchDate: streak.launchDate,
     timezone: streak.timezone
+  }
+}
+
+function parseLotteryRewards(raw: unknown): Map<string, { id: number | null; status: string }> {
+  const rewards = new Map<string, { id: number | null; status: string }>()
+  const data = asObject(raw)
+  const items = Array.isArray(data?.items) ? data.items : []
+  for (const item of items) {
+    const source = asObject(item)
+    if (!source) continue
+    const uuid = trimmedString(source.draw_uuid) ?? trimmedString(source.drawUuid)
+    if (!uuid) continue
+    const id = Math.max(0, Math.round(toFiniteNumber(source.id, 0)))
+    rewards.set(uuid, {
+      id: id > 0 ? id : null,
+      status: (trimmedString(source.status) ?? '').toLowerCase()
+    })
+  }
+  return rewards
+}
+
+function parseActivityLotteryDraw(
+  raw: unknown,
+  rewards: Map<string, { id: number | null; status: string }>
+): ActivityLotteryDraw | null {
+  const source = asObject(raw)
+  if (!source) return null
+  const prizeName =
+    trimmedString(source.prize_name) ?? trimmedString(source.prizeName) ?? trimmedString(source.name) ?? '奖励'
+  const rawType = (trimmedString(source.prize_type) ?? trimmedString(source.prizeType) ?? '').toLowerCase()
+  const creditAmount = Math.max(0, toFiniteNumber(source.credit_amount ?? source.creditAmount ?? source.credit, 0))
+  const prizeType: ActivityLotteryDraw['prizeType'] =
+    rawType === 'physical' ? 'physical' : rawType === 'credit' || creditAmount > 0 ? 'credit' : 'unknown'
+  const drawAtRaw = source.draw_at ?? source.drawAt ?? source.created_at ?? source.createdAt
+  const drawAt = parseTimestamp(drawAtRaw)
+  const drawAtText = trimmedString(drawAtRaw)
+  const uuid = trimmedString(source.draw_uuid) ?? trimmedString(source.drawUuid) ?? trimmedString(source.uuid)
+  const reward = uuid ? rewards.get(uuid) : undefined
+  const rewardStatus = reward?.status ?? (trimmedString(source.status) ?? '').toLowerCase()
+  let status: ActivityLotteryDrawStatus = null
+  if (prizeType === 'physical') {
+    if (rewardStatus === 'claimed') status = 'claimed'
+    else if (rewardStatus === 'pending' || reward) status = 'pending'
+  } else if (prizeType === 'credit') {
+    status = 'credit_granted'
+  }
+  const explicitRewardId = Math.max(0, Math.round(toFiniteNumber(source.reward_id ?? source.rewardId, 0)))
+  return {
+    uuid: uuid ?? `${drawAt ?? 0}-${prizeName}`,
+    prizeName,
+    prizeType,
+    creditAmount,
+    drawAt,
+    drawAtText,
+    status,
+    rewardId: reward?.id ?? (explicitRewardId > 0 ? explicitRewardId : null)
+  }
+}
+
+export async function fetchActivityLottery(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  page = 1,
+  pageSize = LOTTERY_PAGE_SIZE,
+  options: ApiRequestOptions = {}
+): Promise<ActivityLottery> {
+  const now = options.now ?? Date.now
+  const safePage = Math.max(1, Math.floor(toFiniteNumber(page, 1)))
+  const safePageSize = Math.min(50, Math.max(1, Math.floor(toFiniteNumber(pageSize, LOTTERY_PAGE_SIZE))))
+  const drawsPath = `${ACTIVITY_LOTTERY_DRAWS_PATH}?page=${safePage}&page_size=${safePageSize}`
+  const [summaryRes, drawsRes] = await Promise.all([
+    getJson(auth, ACTIVITY_LOTTERY_SUMMARY_PATH, options),
+    getJson(auth, drawsPath, options)
+  ])
+  if (!summaryRes.ok) throw new Error(`抽奖状态接口返回 HTTP ${summaryRes.status}`)
+  if (!summaryRes.body) throw new Error('抽奖状态接口返回了无法解析的 JSON')
+  if (summaryRes.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`抽奖状态接口错误 code=${String(summaryRes.body.code)}${expiredHint}`)
+  }
+  if (!drawsRes.ok) throw new Error(`抽奖记录接口返回 HTTP ${drawsRes.status}`)
+  if (!drawsRes.body) throw new Error('抽奖记录接口返回了无法解析的 JSON')
+  if (drawsRes.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < now() ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`抽奖记录接口错误 code=${String(drawsRes.body.code)}${expiredHint}`)
+  }
+
+  const summaryData = asObject(summaryRes.body.data)
+  const module = asObject(summaryData?.module)
+  const enabled = summaryData?.module === null
+    ? null
+    : module?.enabled === true
+      ? true
+      : module?.enabled === false
+        ? false
+        : null
+  const chances = Math.max(0, Math.round(toFiniteNumber(summaryData?.chances ?? summaryData?.balance, 0)))
+  const drawsData = asObject(drawsRes.body.data)
+
+  let rewards = new Map<string, { id: number | null; status: string }>()
+  try {
+    const rewardsRes = await getJson(
+      auth,
+      `${ACTIVITY_LOTTERY_REWARDS_PATH}?page=1&page_size=50`,
+      options
+    )
+    if (rewardsRes.ok && rewardsRes.body?.code === 0) {
+      rewards = parseLotteryRewards(rewardsRes.body.data)
+    }
+  } catch {
+    // Draw history still works when reward shipping details are unavailable.
+  }
+
+  const rawItems = Array.isArray(drawsData?.items) ? drawsData.items : []
+  const draws: ActivityLotteryDraw[] = []
+  for (const raw of rawItems) {
+    const draw = parseActivityLotteryDraw(raw, rewards)
+    if (draw) draws.push(draw)
+  }
+  return {
+    enabled,
+    chances,
+    draws,
+    total: Math.max(0, Math.round(toFiniteNumber(drawsData?.total, draws.length))),
+    page: Math.max(1, Math.round(toFiniteNumber(drawsData?.page, safePage))),
+    pageSize: safePageSize
+  }
+}
+
+export async function drawActivityLottery(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  options: ApiRequestOptions = {}
+): Promise<ActivityLotteryDrawResult> {
+  const res = await postJson(
+    auth,
+    ACTIVITY_LOTTERY_DRAW_PATH,
+    options,
+    JSON.stringify({ client_token: randomUUID() }),
+    true
+  )
+  if (res.ok && res.body?.code === 0) {
+    const data = asObject(res.body.data)
+    const prize =
+      asObject(data?.prize) ?? asObject(data?.draw) ?? asObject(data?.result) ?? asObject(data?.reward) ?? data
+    const prizeName =
+      trimmedString(prize?.prize_name) ?? trimmedString(prize?.prizeName) ?? trimmedString(prize?.name) ?? '奖励'
+    const creditAmount = Math.max(0, toFiniteNumber(prize?.credit_amount ?? prize?.creditAmount ?? prize?.credit, 0))
+    const rawType = (trimmedString(prize?.prize_type) ?? trimmedString(prize?.prizeType) ?? '').toLowerCase()
+    const prizeType: ActivityLotteryDrawResult['prizeType'] =
+      rawType === 'physical' ? 'physical' : rawType === 'credit' || creditAmount > 0 ? 'credit' : 'unknown'
+    return { prizeName, prizeType, creditAmount, message: `抽中 ${prizeName}` }
+  }
+
+  const rawMessage = trimmedString(res.body?.msg) ?? ''
+  const lower = rawMessage.toLowerCase()
+  if (lower.includes('lottery disabled')) throw new Error('抽奖活动当前未开启')
+  if (lower.includes('insufficient lottery chance') || lower.includes('no lottery chance')) {
+    throw new Error('抽奖次数不足，兑换连登奖励可获得抽奖次数')
+  }
+  if (res.status === 503) throw new Error('奖池暂时不可用，请稍后重试')
+  if (rawMessage) throw new Error(`抽奖失败：${rawMessage}`)
+  throw new Error(`抽奖接口返回 HTTP ${res.status}`)
+}
+
+function parseCreditUsageRecord(raw: unknown): CreditUsageRecord | null {
+  const source = asObject(raw)
+  if (!source) return null
+  const requestTimeRaw = source.requestTime ?? source.request_time ?? source.createdAt ?? source.created_at
+  const requestTimeText = trimmedString(requestTimeRaw)
+  return {
+    requestId: trimmedString(source.requestId) ?? trimmedString(source.request_id) ?? '',
+    credit: Math.max(0, toFiniteNumber(source.credit, 0)),
+    model: trimmedString(source.model) ?? '',
+    client: trimmedString(source.client) ?? '',
+    requestTime: parseTimestamp(requestTimeRaw),
+    requestTimeText,
+    input: trimmedString(source.inputTrunc) ?? trimmedString(source.input) ?? '',
+    appType: trimmedString(source.appType) ?? '',
+    agentPurpose: trimmedString(source.agentPurpose) ?? '',
+    subscribeType: trimmedString(source.subscribeType) ?? ''
+  }
+}
+
+export async function fetchCreditUsage(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  page = 1,
+  pageSize = 5,
+  options: ApiRequestOptions = {}
+): Promise<CreditUsagePage> {
+  const now = options.now ?? Date.now
+  const nowMs = now()
+  const safePage = Math.max(1, Math.floor(toFiniteNumber(page, 1)))
+  const safePageSize = Math.min(100, Math.max(1, Math.floor(toFiniteNumber(pageSize, 5))))
+  const endDate = getBeijingDateString(nowMs)
+  const startDate = getBeijingDateString(nowMs - (CREDIT_USAGE_DAYS - 1) * 24 * 60 * 60 * 1000)
+  const res = await postJson(
+    auth,
+    CREDIT_USAGE_PATH,
+    options,
+    JSON.stringify({
+      startTime: `${startDate} 00:00:00`,
+      endTime: `${endDate} 23:59:59`,
+      pageNum: safePage,
+      pageSize: safePageSize
+    }),
+    true,
+    { Language: 'zh' }
+  )
+  if (!res.ok) throw new Error(`消耗明细接口返回 HTTP ${res.status}`)
+  if (!res.body) throw new Error('消耗明细接口返回了无法解析的 JSON')
+  if (res.body.code !== 0) {
+    const expiredHint =
+      auth.expiresAt !== null && auth.expiresAt < nowMs ? '（本地 token 已过期，请重新登录）' : ''
+    throw new Error(`消耗明细接口错误 code=${String(res.body.code)}${expiredHint}`)
+  }
+
+  const data = asObject(res.body.data)
+  const rawItems = Array.isArray(data?.data) ? data.data : []
+  const items: CreditUsageRecord[] = []
+  for (const raw of rawItems) {
+    const item = parseCreditUsageRecord(raw)
+    if (item) items.push(item)
+  }
+  return {
+    items,
+    total: Math.max(0, Math.round(toFiniteNumber(data?.total, items.length))),
+    page: safePage,
+    pageSize: safePageSize,
+    startDate,
+    endDate
   }
 }
 

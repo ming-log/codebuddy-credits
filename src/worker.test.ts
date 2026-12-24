@@ -6,15 +6,18 @@ import {
   claimTravelReward,
   departTravel,
   fetchActivityCalendar,
+  fetchActivityLottery,
   fetchActivityStatus,
   fetchBuddyInfo,
   fetchCheckinStatus,
   fetchCreditBalance,
+  fetchCreditUsage,
   fetchInviteInfo,
   fetchInviteRecords,
   fetchTravelConfig,
   fetchTravelStatus,
   INVITE_LINK_BASE_URL,
+  drawActivityLottery,
   renewAuth,
   shouldRenewAuth,
   submitDailyCheckin,
@@ -39,7 +42,7 @@ import {
   STORAGE_CACHE_KEY,
   STORAGE_CHECKIN_KEY
 } from './config.ts'
-import type { TravelBuddy, TravelLocation, TravelStatus } from './protocol.ts'
+import type { ActivityLottery, CreditUsagePage, TravelBuddy, TravelLocation, TravelStatus } from './protocol.ts'
 import * as workerModule from './index.ts'
 
 const MOCK_NOW_MS = Date.UTC(2026, 11, 18, 3, 0, 0) // 2026-12-18 11:00:00 Beijing
@@ -83,6 +86,58 @@ const SAMPLE_ACTIVITY_CALENDAR = {
   makeupCards: { balance: 1, max: 4 },
   launchDate: '2026-06-17',
   timezone: 'Asia/Shanghai'
+}
+
+const SAMPLE_ACTIVITY_LOTTERY: ActivityLottery = {
+  enabled: true,
+  chances: 2,
+  draws: [
+    {
+      uuid: 'd1',
+      prizeName: '10 积分',
+      prizeType: 'credit',
+      creditAmount: 10,
+      drawAt: MOCK_NOW_MS - 60_000,
+      drawAtText: '2026-12-18 10:59:00',
+      status: 'credit_granted',
+      rewardId: null
+    },
+    {
+      uuid: 'd2',
+      prizeName: '杯子',
+      prizeType: 'physical',
+      creditAmount: 0,
+      drawAt: MOCK_NOW_MS - 120_000,
+      drawAtText: '2026-12-18 10:58:00',
+      status: 'pending',
+      rewardId: 11
+    }
+  ],
+  total: 12,
+  page: 1,
+  pageSize: 5
+}
+
+const SAMPLE_USAGE_PAGE: CreditUsagePage = {
+  items: [
+    {
+      requestId: 'r1',
+      credit: 0.42,
+      model: 'deepseek-v4.1-flash',
+      client: 'CLI',
+      requestTime: MOCK_NOW_MS - 60_000,
+      requestTimeText: '2026-12-18 10:59:00',
+      input: '你好',
+      appType: 'codebuddy',
+      agentPurpose: 'conversation',
+      subscribeType: 'free'
+    }
+  ],
+  total: 12,
+  page: 1,
+  pageSize: 5,
+  startDate: '2026-11-19',
+  endDate: '2026-12-18'
 }
 
 const IDLE_TRAVEL_STATUS: TravelStatus = {
@@ -503,6 +558,8 @@ describe('config helpers', () => {
       active: false,
       triggered: true,
       score: 0,
+      triggerAttempts: 2,
+      lastTriggerAt: MOCK_NOW_MS - 60_000,
       updatedAt: MOCK_NOW_MS
     })
     assert.deepEqual(parsed, {
@@ -510,6 +567,21 @@ describe('config helpers', () => {
       active: false,
       triggered: true,
       score: 0,
+      triggerAttempts: 2,
+      lastTriggerAt: MOCK_NOW_MS - 60_000,
+      updatedAt: MOCK_NOW_MS
+    })
+    assert.deepEqual(parseActivityCache({
+      date: MOCK_TODAY,
+      active: false,
+      triggered: false,
+      triggerAttempts: -1,
+      lastTriggerAt: 'bad',
+      updatedAt: MOCK_NOW_MS
+    }), {
+      date: MOCK_TODAY,
+      active: false,
+      triggered: false,
       updatedAt: MOCK_NOW_MS
     })
     assert.equal(parseActivityCache({ date: 'bad', active: true, triggered: false, updatedAt: 1 }), null)
@@ -1161,6 +1233,167 @@ describe('billing & checkin API client', () => {
     assert.equal(calendar.timezone, 'Asia/Shanghai')
   })
 
+  test('fetches activity lottery status, draws and physical reward statuses', async () => {
+    const urls: string[] = []
+    const lottery = await fetchActivityLottery(DEFAULT_MOCK_AUTH, 2, 5, {
+      now: () => MOCK_NOW_MS,
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input)
+        urls.push(url)
+        if (url.endsWith('/activity/growth/lottery/summary')) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { chances: 2, module: { enabled: true } }
+          }), { status: 200 })
+        }
+        if (url.includes('/activity/growth/lottery/draws')) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                {
+                  draw_uuid: 'd1', prize_name: '10 积分', prize_type: 'credit',
+                  credit_amount: 10, draw_at: '2026-12-18 10:00:00'
+                },
+                {
+                  draw_uuid: 'd2', prize_name: '杯子', prize_type: 'physical',
+                  credit_amount: 0, draw_at: '2026-12-17 09:30:00'
+                },
+                {
+                  draw_uuid: 'd3', prize_name: '胸针', prize_type: 'physical',
+                  credit_amount: 0, draw_at: '2026-12-16 09:30:00'
+                }
+              ],
+              total: 12,
+              page: 2,
+              page_size: 5
+            }
+          }), { status: 200 })
+        }
+        if (url.includes('/activity/growth/lottery/rewards')) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                { id: 11, draw_uuid: 'd2', status: 'pending' },
+                { id: 12, draw_uuid: 'd3', status: 'claimed' }
+              ],
+              total: 2
+            }
+          }), { status: 200 })
+        }
+        throw new Error(`unexpected url: ${url}`)
+      }) as typeof fetch
+    })
+
+    assert.deepEqual(urls.sort(), [
+      'https://www.codebuddy.cn/activity/growth/lottery/draws?page=2&page_size=5',
+      'https://www.codebuddy.cn/activity/growth/lottery/rewards?page=1&page_size=50',
+      'https://www.codebuddy.cn/activity/growth/lottery/summary'
+    ])
+    assert.equal(lottery.enabled, true)
+    assert.equal(lottery.chances, 2)
+    assert.equal(lottery.total, 12)
+    assert.equal(lottery.page, 2)
+    assert.equal(lottery.pageSize, 5)
+    assert.equal(lottery.draws[0].prizeName, '10 积分')
+    assert.equal(lottery.draws[0].status, 'credit_granted')
+    assert.equal(lottery.draws[0].drawAt, Date.UTC(2026, 11, 18, 2, 0, 0))
+    assert.equal(lottery.draws[1].status, 'pending')
+    assert.equal(lottery.draws[1].rewardId, 11)
+    assert.equal(lottery.draws[2].status, 'claimed')
+  })
+
+  test('draws activity lottery with a client token and maps business errors', async () => {
+    let method = ''
+    let body = ''
+    const result = await drawActivityLottery(DEFAULT_MOCK_AUTH, {
+      fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+        method = String(init?.method ?? '')
+        body = String(init?.body ?? '')
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { prize: { prize_name: '100 积分', prize_type: 'credit', credit_amount: 100 } }
+        }), { status: 200 })
+      }) as typeof fetch
+    })
+    assert.equal(method, 'POST')
+    assert.match(body, /"client_token":"[^"]+"/)
+    assert.deepEqual(result, {
+      prizeName: '100 积分',
+      prizeType: 'credit',
+      creditAmount: 100,
+      message: '抽中 100 积分'
+    })
+
+    await assert.rejects(
+      () => drawActivityLottery(DEFAULT_MOCK_AUTH, {
+        fetchImpl: (async () => new Response(JSON.stringify({
+          code: 40001,
+          msg: 'insufficient lottery chance balance'
+        }), { status: 400 })) as typeof fetch
+      }),
+      /抽奖次数不足/
+    )
+    await assert.rejects(
+      () => drawActivityLottery(DEFAULT_MOCK_AUTH, {
+        fetchImpl: (async () => new Response(JSON.stringify({
+          code: 40002,
+          msg: 'lottery disabled'
+        }), { status: 400 })) as typeof fetch
+      }),
+      /未开启/
+    )
+  })
+
+  test('fetches recent credit usage with pagination and Beijing date range', async () => {
+    let capturedBody = ''
+    let languageHeader = ''
+    const page = await fetchCreditUsage(DEFAULT_MOCK_AUTH, 2, 5, {
+      now: () => MOCK_NOW_MS,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        assert.equal(String(input), 'https://www.codebuddy.cn/billing/meter/get-user-request-usage')
+        assert.equal(init?.method, 'POST')
+        capturedBody = String(init?.body ?? '')
+        languageHeader = new Headers(init?.headers).get('Language') ?? ''
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            total: 42,
+            data: [
+              {
+                requestId: 'r1', credit: 0.42, model: 'deepseek-v4.1-flash', client: 'CLI',
+                requestTime: '2026-12-18 10:17:00', inputTrunc: '你好',
+                agentPurpose: 'conversation', appType: 'codebuddy', subscribeType: 'free'
+              },
+              {
+                requestId: 'r2', credit: '1.5', model: 'gpt', client: 'Desktop',
+                requestTime: '2026-12-17 09:00:00', input: 'long', inputTrunc: 'long'
+              }
+            ]
+          }
+        }), { status: 200 })
+      }) as typeof fetch
+    })
+
+    const parsed = JSON.parse(capturedBody) as Record<string, unknown>
+    assert.equal(parsed.pageNum, 2)
+    assert.equal(parsed.pageSize, 5)
+    assert.equal(parsed.startTime, '2026-11-19 00:00:00')
+    assert.equal(parsed.endTime, '2026-12-18 23:59:59')
+    assert.equal(languageHeader, 'zh')
+    assert.equal(page.items.length, 2)
+    assert.equal(page.total, 42)
+    assert.equal(page.page, 2)
+    assert.equal(page.pageSize, 5)
+    assert.equal(page.startDate, '2026-11-19')
+    assert.equal(page.endDate, '2026-12-18')
+    assert.equal(page.items[0].input, '你好')
+    assert.equal(page.items[0].credit, 0.42)
+    assert.equal(page.items[0].requestTime, Date.UTC(2026, 11, 18, 2, 17, 0))
+    assert.equal(page.items[1].credit, 1.5)
+  })
+
   test('uses a makeup card and maps makeup business errors', async () => {
     let capturedUrl = ''
     let capturedMethod = ''
@@ -1718,7 +1951,7 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
       fetchCheckinStatus: async () => CHECKED_IN_STATUS,
       fetchActivityStatus: async () => {
         activityFetches += 1
-        return { date: MOCK_TODAY, active, score: active ? 2 : 0, statusText: null }
+        return { date: getBeijingDateString(now), active, score: active ? 2 : 0, statusText: null }
       },
       triggerActivityChat: async () => {
         chats += 1
@@ -1792,6 +2025,104 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
     assert.equal(account.error, null)
     assert.equal(chats, 1)
     assert.equal(activityFetches, 3)
+    await worker.deactivate()
+  })
+
+  test('waits for the server activity date to roll over before triggering', async () => {
+    let now = Date.UTC(2026, 11, 17, 16, 0, 30) // 2026-12-18 00:00:30 Beijing
+    let serverDate = '2026-12-17'
+    let serverActive = true
+    let chats = 0
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => now,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => ({
+        date: serverDate,
+        active: serverActive,
+        score: serverActive ? 3 : 0,
+        statusText: null
+      }),
+      triggerActivityChat: async () => {
+        chats += 1
+        serverActive = true
+      }
+    })
+
+    const host = mockHost({ settings: { autoActivity: true, autoCheckin: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(chats, 0)
+    assert.equal(account.activity, 'unknown')
+    assert.equal(account.error, null)
+
+    now += 61 * 1000
+    serverDate = MOCK_TODAY
+    serverActive = false
+    await worker.command('refresh')
+    account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(chats, 1)
+    assert.equal(account.activity, 'active')
+    assert.equal(account.error, null)
+    await worker.deactivate()
+  })
+
+  test('retries the activity chat when the server stays inactive and caps daily attempts', async () => {
+    let now = MOCK_NOW_MS
+    let activityFetches = 0
+    let chats = 0
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => now,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => {
+        activityFetches += 1
+        return { date: MOCK_TODAY, active: false, score: 0, statusText: null }
+      },
+      triggerActivityChat: async () => {
+        chats += 1
+      }
+    })
+
+    const host = mockHost({ settings: { autoActivity: true, autoCheckin: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(chats, 1)
+    assert.equal(activityFetches, 2)
+    assert.equal(account.activity, 'triggered')
+
+    now += 61 * 1000
+    await worker.command('refresh')
+    assert.equal(chats, 1)
+    assert.equal(activityFetches, 3)
+
+    now += 5 * 60 * 1000
+    await worker.command('refresh')
+    assert.equal(chats, 2)
+    assert.equal(activityFetches, 5)
+
+    for (let attempt = 3; attempt <= 4; attempt++) {
+      now += 5 * 60 * 1000
+      await worker.command('refresh')
+      assert.equal(chats, attempt)
+    }
+
+    now += 5 * 60 * 1000
+    await worker.command('refresh')
+    account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(chats, 4)
+    assert.equal(account.activity, 'triggered')
+    assert.equal(account.error, null)
     await worker.deactivate()
   })
 
@@ -1928,6 +2259,102 @@ describe('worker lifecycle, status bar, and WorkBuddy checkin', () => {
     assert.equal(calendar.streak.days, 2)
     assert.equal(calendar.cells[1].score, 32)
     assert.equal(calendar.makeupCards.balance, 1)
+    await worker.deactivate()
+  })
+
+  test('returns activity lottery and draw history through the panel bridge', async () => {
+    const requestedPages: number[] = []
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityLottery: async (_auth, page, pageSize) => {
+        requestedPages.push(page)
+        assert.equal(pageSize, 5)
+        return { ...SAMPLE_ACTIVITY_LOTTERY, page }
+      }
+    })
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+
+    const first = await worker.request('accounts.lottery', { id: account.id, page: 1 })
+    assert.equal(first.chances, 2)
+    assert.equal(first.draws.length, 2)
+    assert.equal(first.total, 12)
+    assert.equal(first.draws[1].status, 'pending')
+
+    const second = await worker.request('accounts.lottery', { id: account.id, page: 2 })
+    assert.equal(second.page, 2)
+    assert.deepEqual(requestedPages, [1, 2])
+    await worker.deactivate()
+  })
+
+  test('draws the activity lottery, refreshes balance, and returns updated lottery', async () => {
+    let draws = 0
+    let balanceCalls = 0
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => {
+        balanceCalls += 1
+        const credits = draws > 0 ? 510 : 500
+        return { credits, formatted: String(credits) }
+      },
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      drawActivityLottery: async () => {
+        draws += 1
+        return { prizeName: '10 积分', prizeType: 'credit', creditAmount: 10, message: '抽中 10 积分' }
+      },
+      fetchActivityLottery: async () => ({ ...SAMPLE_ACTIVITY_LOTTERY, chances: 1, total: 13 })
+    })
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(balanceCalls, 1)
+    assert.equal(account.credits, 500)
+
+    const result = await worker.request('accounts.lotteryDraw', { id: account.id })
+    assert.equal(draws, 1)
+    assert.equal(result.message, '抽中 10 积分')
+    assert.equal(result.lottery?.chances, 1)
+    assert.equal(result.lottery?.total, 13)
+    assert.equal(balanceCalls, 2)
+    const updated = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(updated.credits, 510)
+    await worker.deactivate()
+  })
+
+  test('returns recent credit usage through the panel bridge', async () => {
+    const requested: Array<[number, number]> = []
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => DEFAULT_MOCK_AUTH,
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchCreditUsage: async (_auth, page, pageSize) => {
+        requested.push([page, pageSize])
+        return { ...SAMPLE_USAGE_PAGE, page }
+      }
+    })
+    const host = mockHost({ settings: { autoCheckin: false, autoActivity: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const account = (await worker.request('accounts.list', {})).accounts[0]
+
+    const usage = await worker.request('accounts.usage', { id: account.id, page: 2 })
+    assert.deepEqual(requested, [[2, 5]])
+    assert.equal(usage.page, 2)
+    assert.equal(usage.total, 12)
+    assert.equal(usage.items[0].input, '你好')
+    assert.equal(usage.items[0].credit, 0.42)
+    assert.equal(usage.startDate, '2026-11-19')
     await worker.deactivate()
   })
 
