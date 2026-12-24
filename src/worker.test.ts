@@ -1,5 +1,8 @@
 import { afterEach, assert, beforeEach, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { execFile as ExecFileFn } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import {
   AuthRejectedError,
   buildUserAgent,
@@ -28,8 +31,11 @@ import {
   waitForCodeBuddyLogin
 } from './api.ts'
 import { ACTIVITY_CHAT_MODEL, ACTIVITY_CHAT_PROMPT, triggerActivityChat } from './activity.ts'
-import { expandHome, getCandidateAuthPaths, parseAuthSession, readCodeBuddyAuth, sanitizeDomain } from './auth.ts'
-import { ACCOUNT_IDS_KEY, ACCOUNT_META_KEY } from './accounts.ts'
+import { expandHome, getCandidateAuthPaths, getPrimaryCodeBuddyAuthPath, parseAuthSession, readCodeBuddyAuth, sanitizeDomain } from './auth.ts'
+import {
+  ACCOUNT_IDS_KEY, ACCOUNT_META_KEY, WORKBUDDY_DESKTOP_DOMAIN, buildWorkBuddyDesktopSession,
+  getWorkBuddyDesktopAuthPath, syncWorkBuddyDesktopSession, writeCliSession
+} from './accounts.ts'
 import type { AuthInfo } from './auth.ts'
 import { parseCreditPackageResponse, parsePlanInfo, resolvePlanInfo, summarizeCreditPackages, type CreditPackage } from './packages.ts'
 import {
@@ -184,6 +190,8 @@ const SAMPLE_TRAVEL_LOCATIONS: TravelLocation[] = [
 
 beforeEach(() => {
   workerModule.setRuntimeDepsForTest({
+    installCliSession: async () => {},
+    syncWorkBuddy: async () => {},
     fetchActivityStatus: async () => ACTIVE_ACTIVITY_STATUS,
     triggerActivityChat: async () => {},
     fetchActivityCalendar: async () => SAMPLE_ACTIVITY_CALENDAR,
@@ -334,6 +342,7 @@ describe('multi-account management and renewal', () => {
     const saved = sampleAccount('bob', now, now - 86400000)
     const signins: string[] = []
     const renewals: string[] = []
+    const syncedWorkBuddy: string[] = []
     const aliceId = current.accountId!
     const bobId = saved.accountId!
     const host = mockHost({
@@ -347,6 +356,7 @@ describe('multi-account management and renewal', () => {
     workerModule.setRuntimeDepsForTest({
       schedulePoll: false, now: () => now, readAuth: async () => current,
       replaceCurrentSession: async (_previous, next) => { current = { ...next, sourcePath: current.sourcePath } },
+      syncWorkBuddy: async auth => { syncedWorkBuddy.push(auth.accountId!) },
       renewAuth: async auth => {
         renewals.push(auth.accountId!)
         return sampleAccount(auth.accountName!, now)
@@ -372,6 +382,7 @@ describe('multi-account management and renewal', () => {
     assert.equal(JSON.parse(String(host.data().secrets[`account:${bobId}`])).auth.refreshToken, `refresh-bob-${now}`)
     await worker.request('accounts.action', { action: 'switch', id: bobId })
     assert.equal(current.accountId, bobId)
+    assert.deepEqual(syncedWorkBuddy, [bobId])
     assert.equal(updatesFor(host, STATUS_BAR_ITEM_ID).at(-1)?.text, 'CBC[bob]: 2000')
     assert.equal(signins.length, 2)
     await worker.deactivate()
@@ -383,6 +394,8 @@ describe('multi-account management and renewal', () => {
     await worker.command('refresh')
     assert.equal(signins.length, 4)
     assert.equal(renewals.length, 3)
+    assert.ok(syncedWorkBuddy.length >= 2)
+    assert.ok(syncedWorkBuddy.every(id => id === bobId))
     await worker.deactivate()
   })
 
@@ -637,6 +650,8 @@ describe('multi-account management and renewal', () => {
     }, '插件登录')
     const host = mockHost({ settings: { autoCheckin: false, autoRenew: false } })
     let pollCount = 0
+    const installed: Array<{ accountId?: string; destination: string }> = []
+    const syncedWorkBuddy: string[] = []
     workerModule.setRuntimeDepsForTest({
       schedulePoll: false,
       now: () => MOCK_NOW_MS,
@@ -651,7 +666,11 @@ describe('multi-account management and renewal', () => {
         return pollCount === 1 ? { status: 'pending' } : { status: 'success', auth: loginAuth }
       },
       fetchBalance: async () => ({ credits: 432.1, formatted: '432.1' }),
-      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      installCliSession: async (auth, destination) => {
+        installed.push({ accountId: auth.accountId, destination })
+      },
+      syncWorkBuddy: async auth => { syncedWorkBuddy.push(auth.accountId!) }
     })
     const worker = await mountWorker(workerModule, { host })
     const started = await worker.request('accounts.loginStart', {})
@@ -664,14 +683,77 @@ describe('multi-account management and renewal', () => {
     assert.equal(saved.accountName, '登录用户')
     const view = saved.snapshot.accounts.find(account => account.id === loginAuth.accountId)
     assert.equal(view?.saved, true)
+    assert.equal(view?.current, true)
     assert.equal(view?.name, '登录用户')
     assert.equal(view?.balance, '432.1')
+    assert.equal(saved.snapshot.message, '已登录并同步两端账号：登录用户')
+    assert.equal(installed.length, 1)
+    assert.equal(installed[0].accountId, loginAuth.accountId)
+    assert.ok(installed[0].destination.endsWith('Tencent-Cloud.coding-copilot.info'))
+    assert.deepEqual(syncedWorkBuddy, [loginAuth.accountId])
     assert.deepEqual(host.data().storage[ACCOUNT_IDS_KEY], [loginAuth.accountId])
     assert.equal(
       JSON.parse(String(host.data().secrets[`account:${loginAuth.accountId}`])).auth.accessToken,
       'login-access'
     )
     await worker.deactivate()
+  })
+})
+
+describe('credential synchronization', () => {
+  test('builds a WorkBuddy desktop session from a CodeBuddy account without a refresh token', () => {
+    const auth = sampleAccount('sync-user', MOCK_NOW_MS)
+    const session = buildWorkBuddyDesktopSession(auth)
+    const sessionAuth = session.auth as Record<string, unknown>
+    assert.equal(sessionAuth.accessToken, auth.accessToken)
+    assert.equal(sessionAuth.domain, WORKBUDDY_DESKTOP_DOMAIN)
+    assert.equal('refreshToken' in sessionAuth, false)
+    assert.equal('refreshExpiresAt' in sessionAuth, false)
+    assert.equal((session.account as Record<string, unknown>).uid, 'sync-user')
+    assert.equal((session.accounts as unknown[]).length, 1)
+    assert.equal((session.allAccounts as unknown[]).length, 1)
+    assert.equal((auth.session?.auth as Record<string, unknown>).domain, 'www.codebuddy.cn')
+  })
+
+  test('resolves the WorkBuddy desktop credential path across platforms', () => {
+    assert.equal(
+      getWorkBuddyDesktopAuthPath({ homeDir: '/home/ming', platform: 'linux', env: {} }),
+      '/home/ming/.workbuddy/auth/workbuddy-desktop.info'
+    )
+    assert.equal(
+      getWorkBuddyDesktopAuthPath({ homeDir: 'C:\\Users\\ming', platform: 'win32', env: {} }),
+      'C:\\Users\\ming\\.workbuddy\\auth\\workbuddy-desktop.info'
+    )
+    assert.equal(
+      getWorkBuddyDesktopAuthPath({ homeDir: '/home/ming', platform: 'linux', env: { WORKBUDDY_CONFIG_DIR: '/tmp/wb' } }),
+      '/tmp/wb/auth/workbuddy-desktop.info'
+    )
+  })
+
+  test('writes both credential files atomically and clears logout markers', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'codebuddy-credits-sync-'))
+    try {
+      const cliFile = path.join(tempDir, 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'Tencent-Cloud.coding-copilot.info')
+      const workbuddyFile = path.join(tempDir, '.workbuddy', 'auth', 'workbuddy-desktop.info')
+      await mkdir(path.dirname(cliFile), { recursive: true })
+      await mkdir(path.dirname(workbuddyFile), { recursive: true })
+      await writeFile(`${cliFile}.logged-out`, '1')
+      await writeFile(`${workbuddyFile}.logged-out`, '1')
+      const auth = sampleAccount('file-sync', MOCK_NOW_MS)
+      await writeCliSession(auth, cliFile)
+      await syncWorkBuddyDesktopSession(auth, { filePath: workbuddyFile })
+      const cli = JSON.parse(await readFile(cliFile, 'utf8')) as { auth: Record<string, unknown> }
+      const workbuddy = JSON.parse(await readFile(workbuddyFile, 'utf8')) as { auth: Record<string, unknown> }
+      assert.equal(cli.auth.accessToken, auth.accessToken)
+      assert.equal(cli.auth.domain, 'www.codebuddy.cn')
+      assert.equal(workbuddy.auth.accessToken, auth.accessToken)
+      assert.equal(workbuddy.auth.domain, WORKBUDDY_DESKTOP_DOMAIN)
+      assert.equal('refreshToken' in workbuddy.auth, false)
+      await assert.rejects(() => readFile(`${cliFile}.logged-out`, 'utf8'))
+      await assert.rejects(() => readFile(`${workbuddyFile}.logged-out`, 'utf8'))
+    } finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -917,6 +999,26 @@ describe('auth path resolution and reading', () => {
   test('expands tilde in custom authFilePath across platforms', () => {
     assert.equal(expandHome('~/auth.info', '/home/ming', 'linux'), '/home/ming/auth.info')
     assert.equal(expandHome('~\\auth.info', 'C:\\Users\\ming', 'win32'), 'C:\\Users\\ming\\auth.info')
+  })
+
+  test('resolves the primary CodeBuddy CLI credential path and honors custom paths', () => {
+    assert.equal(getPrimaryCodeBuddyAuthPath({
+      platform: 'win32',
+      env: { LOCALAPPDATA: 'D:\\Users\\ming\\AppData\\Local' },
+      homeDir: 'C:\\Users\\ming'
+    }), 'D:\\Users\\ming\\AppData\\Local\\CodeBuddyExtension\\Data\\Public\\auth\\Tencent-Cloud.coding-copilot.info')
+    assert.equal(getPrimaryCodeBuddyAuthPath({
+      platform: 'linux',
+      env: {},
+      homeDir: '/home/ming',
+      customPath: '~/custom/Tencent-Cloud.coding-copilot.info'
+    }), '/home/ming/custom/Tencent-Cloud.coding-copilot.info')
+    assert.equal(getPrimaryCodeBuddyAuthPath({
+      platform: 'linux',
+      env: {},
+      homeDir: '/home/ming',
+      customPath: '~/not-cli.info'
+    }), '/home/ming/not-cli.info')
   })
 
   test('sanitizes domain safely', () => {

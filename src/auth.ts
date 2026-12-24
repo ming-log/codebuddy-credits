@@ -110,6 +110,24 @@ export function getCandidateAuthPaths(options: ResolveAuthPathOptions = {}): str
   return unique
 }
 
+export function getPrimaryCodeBuddyAuthPath(options: ResolveAuthPathOptions = {}): string {
+  const platform = options.platform ?? process.platform
+  const env = options.env ?? process.env
+  const homeDir = options.homeDir ?? os.homedir()
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix
+  const customPath = options.customPath?.trim()
+  if (customPath) {
+    const expanded = expandHome(customPath, homeDir, platform)
+    return pathImpl.normalize(expanded)
+  }
+  const found = getCandidateAuthPaths({ platform, env, homeDir })
+    .find(candidate => /(?:^|[\\/])Tencent-Cloud\.coding-copilot\.info$/i.test(candidate))
+  if (!found) {
+    throw new Error('无法定位 CodeBuddy CLI 凭证路径，请在插件设置中填写 authFilePath')
+  }
+  return pathImpl.normalize(found)
+}
+
 export function sanitizeDomain(rawDomain: unknown): string {
   if (rawDomain == null) return DEFAULT_DOMAIN
   const hostname = typeof rawDomain === 'string'

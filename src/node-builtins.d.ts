@@ -22,10 +22,11 @@ declare var process: NodeJS.Process
 
 declare module 'node:fs/promises' {
   export function access(path: string): Promise<void>
+  export function mkdtemp(prefix: string): Promise<string>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<void>
   export function readFile(path: string, encoding: 'utf8' | 'utf-8'): Promise<string>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
-  export function writeFile(path: string, data: string, options: { flag: 'wx'; mode: number }): Promise<void>
+  export function writeFile(path: string, data: string, options?: { flag?: 'w' | 'wx' | 'a'; mode?: number }): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
   export function unlink(path: string): Promise<void>
   export function readdir(path: string, options: { withFileTypes: true }): Promise<{ name: string; isDirectory(): boolean }[]>
@@ -81,6 +82,7 @@ declare module 'node:os' {
 
 declare module 'node:path' {
   interface PlatformPath {
+    dirname(p: string): string
     join(...paths: string[]): string
     normalize(p: string): string
   }

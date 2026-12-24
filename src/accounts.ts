@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { readFile, writeFile, rename, unlink, readdir } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, rename, unlink, readdir } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -8,6 +8,7 @@ import { parseAuthSession, type AuthInfo } from './auth.ts'
 export const ACCOUNT_IDS_KEY = 'accountIds'
 export const ACCOUNT_META_KEY = 'accountMeta'
 export const CURRENT_ACCOUNT_KEY = 'current'
+export const WORKBUDDY_DESKTOP_DOMAIN = 'www.workbuddy.cn'
 const ACCOUNT_ID_RE = /^www\.codebuddy\.cn:[\w-]{1,128}$/
 
 export type AccountMeta = {
@@ -43,6 +44,85 @@ export function sanitizeAccountMeta(raw: unknown): AccountMeta {
 
 export function accountKey(auth: AuthInfo): string {
   return auth.accountId ?? CURRENT_ACCOUNT_KEY
+}
+
+export interface WorkBuddyDesktopPathOptions {
+  homeDir?: string
+  env?: Record<string, string | undefined>
+  platform?: NodeJS.Platform
+}
+
+export function getWorkBuddyDesktopAuthPath(options: WorkBuddyDesktopPathOptions = {}): string {
+  const platform = options.platform ?? process.platform
+  const env = options.env ?? process.env
+  const homeDir = options.homeDir ?? os.homedir()
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix
+  const configDir = env.WORKBUDDY_CONFIG_DIR?.trim() || pathImpl.join(homeDir, '.workbuddy')
+  return pathImpl.join(configDir, 'auth', 'workbuddy-desktop.info')
+}
+
+export function buildWorkBuddyDesktopSession(auth: AuthInfo): Record<string, unknown> {
+  if (!auth.session || !auth.accountId || auth.domain !== 'www.codebuddy.cn') {
+    throw new Error('当前账号凭证不支持同步到 WorkBuddy 桌面端')
+  }
+  const session = JSON.parse(JSON.stringify(auth.session)) as Record<string, unknown>
+  const sessionAuth = session.auth && typeof session.auth === 'object' && !Array.isArray(session.auth)
+    ? session.auth as Record<string, unknown>
+    : null
+  if (!sessionAuth || typeof sessionAuth.accessToken !== 'string' || !sessionAuth.accessToken.trim()) {
+    throw new Error('当前账号缺少 CodeBuddy 访问凭证，无法同步到 WorkBuddy 桌面端')
+  }
+  const account = session.account && typeof session.account === 'object' && !Array.isArray(session.account)
+    ? session.account as Record<string, unknown>
+    : null
+  if (!account) {
+    throw new Error('当前账号缺少账号信息，无法同步到 WorkBuddy 桌面端')
+  }
+  sessionAuth.domain = WORKBUDDY_DESKTOP_DOMAIN
+  delete sessionAuth.refreshToken
+  delete sessionAuth.refreshExpiresAt
+  delete sessionAuth.refreshExpiresIn
+  session.auth = sessionAuth
+  if (!Array.isArray(session.accounts) || session.accounts.length === 0) session.accounts = [account]
+  if (!Array.isArray(session.allAccounts) || session.allAccounts.length === 0) session.allAccounts = [account]
+  return session
+}
+
+async function removeFileIfExists(file: string): Promise<void> {
+  try {
+    await unlink(file)
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ENOENT') throw error
+  }
+}
+
+async function writeSessionAtomic(destination: string, session: Record<string, unknown>): Promise<void> {
+  await mkdir(path.dirname(destination), { recursive: true })
+  const temporary = `${destination}.${randomUUID()}.tmp`
+  await writeFile(temporary, JSON.stringify(session, null, 2), { flag: 'wx', mode: 0o600 })
+  try {
+    await rename(temporary, destination)
+  } finally {
+    await unlink(temporary).catch(() => undefined)
+  }
+}
+
+export async function writeCliSession(auth: AuthInfo, destination: string): Promise<void> {
+  if (!auth.session || !auth.accountId || auth.domain !== 'www.codebuddy.cn') {
+    throw new Error('当前账号凭证不支持写入 CodeBuddy CLI')
+  }
+  await writeSessionAtomic(destination, auth.session)
+  await removeFileIfExists(`${destination}.logged-out`)
+}
+
+export async function syncWorkBuddyDesktopSession(
+  auth: AuthInfo,
+  options: { filePath?: string } = {}
+): Promise<void> {
+  const session = buildWorkBuddyDesktopSession(auth)
+  const destination = options.filePath ?? getWorkBuddyDesktopAuthPath()
+  await writeSessionAtomic(destination, session)
+  await removeFileIfExists(`${destination}.logged-out`)
 }
 
 function secretKey(id: string): string {

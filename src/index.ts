@@ -10,8 +10,11 @@ import {
   type FetchBalanceResult, type TravelClaimResult, type TravelConfigResult
 } from './api.ts'
 import { triggerActivityChat } from './activity.ts'
-import { parseAuthSession, readCodeBuddyAuth, type AuthInfo, type ReadAuthOptions } from './auth.ts'
-import { AccountVault, accountKey, assertNotLoggedOut, CURRENT_ACCOUNT_KEY, isCliSessionPath, previousBackupPaths, replaceCurrentSession, type AccountMeta } from './accounts.ts'
+import { getPrimaryCodeBuddyAuthPath, parseAuthSession, readCodeBuddyAuth, type AuthInfo, type ReadAuthOptions } from './auth.ts'
+import {
+  AccountVault, accountKey, assertNotLoggedOut, CURRENT_ACCOUNT_KEY, isCliSessionPath, previousBackupPaths,
+  replaceCurrentSession, syncWorkBuddyDesktopSession, writeCliSession, type AccountMeta
+} from './accounts.ts'
 import { openAccountsPanel } from './open-panel.ts'
 import { parseStoredCreditPackages, resolvePlanInfo, summarizeCreditPackages, type CreditPackage } from './packages.ts'
 import type {
@@ -62,6 +65,8 @@ export interface RuntimeDeps {
   startLogin: (options?: ApiRequestOptions) => Promise<CodeBuddyLoginStart>
   waitLogin: (state: string, options?: CodeBuddyLoginWaitOptions) => Promise<CodeBuddyLoginWaitResult>
   replaceCurrentSession: (current: AuthInfo, next: AuthInfo) => Promise<void>
+  installCliSession: (auth: AuthInfo, destination: string) => Promise<void>
+  syncWorkBuddy: (auth: AuthInfo) => Promise<void>
   previousBackupPaths: () => Promise<string[]>
   openPanel: (signal: AbortSignal) => Promise<void>
   now: () => number
@@ -95,6 +100,8 @@ const DEFAULT_RUNTIME_DEPS: RuntimeDeps = {
   startLogin: startCodeBuddyLogin,
   waitLogin: waitForCodeBuddyLogin,
   replaceCurrentSession,
+  installCliSession: writeCliSession,
+  syncWorkBuddy: syncWorkBuddyDesktopSession,
   previousBackupPaths,
   openPanel: openAccountsPanel,
   now: () => Date.now(),
@@ -246,6 +253,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return state
   }
 
+  const syncWorkBuddy = async (auth: AuthInfo) => {
+    try {
+      await deps.syncWorkBuddy(auth)
+    } catch (error) {
+      throw new Error(`同步 WorkBuddy 桌面端凭证失败：${safeError(error, auth)}`)
+    }
+  }
+
   const snapshot = (): AccountSnapshot => {
     const today = getBeijingDateString(deps.now())
     return {
@@ -386,6 +401,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           if (isCliSessionPath(live.sourcePath) && (newest.lastRefreshTime ?? 0) > (live.lastRefreshTime ?? 0)) {
             await deps.replaceCurrentSession(live, newest)
             live = { ...newest, sourcePath: live.sourcePath }
+            await syncWorkBuddy(newest)
             state.renewError = null
           }
           if (previous?.accessToken !== newest.accessToken) {
@@ -424,6 +440,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (live && currentId === id && isCliSessionPath(live.sourcePath)) {
         await deps.replaceCurrentSession(live, state.auth)
         live = { ...state.auth, sourcePath: live.sourcePath }
+        await syncWorkBuddy(state.auth)
       }
     } catch (error) {
       state.renewError = safeError(error, auth)
@@ -888,7 +905,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             }
             await deps.replaceCurrentSession(live, state.auth!)
           }
-          message = '已切换 CLI 账号'
+          await syncWorkBuddy(state.auth!)
+          message = '已切换账号并同步 WorkBuddy 桌面端'
           break
         case 'checkin':
           message = await checkinAccount(state, true)
@@ -981,18 +999,49 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const auth = result.auth
         if (!auth.accountId) throw new Error('登录账号缺少 UID')
         return await enqueue(async () => {
-          const saved = await vault.save(auth)
-          await scanAccounts()
-          const accountId = saved.accountId ?? auth.accountId!
-          const state = states.get(accountId)
-          if (state) {
-            state.saved = true
-            state.auth = saved
-            await refreshBalance(state, false)
+          const previousLive = live
+          let previousSaved: AuthInfo | null = null
+          if (previousLive && previousLive.domain === 'www.codebuddy.cn' && previousLive.accountId) {
+            try {
+              previousSaved = await vault.save(previousLive)
+            } catch (error) {
+              orca.log(`保存切换前账号失败: ${safeError(error, previousLive)}`)
+            }
           }
-          const accountName = saved.accountName ?? accountId.split(':')[1]?.slice(0, 8) ?? 'CodeBuddy 账号'
-          message = `已登录并保存账号：${accountName}`
-          return { status: 'saved' as const, snapshot: snapshot(), accountId, accountName }
+          const saved = await vault.save(auth)
+          const destination = config.authFilePath.trim()
+            ? getPrimaryCodeBuddyAuthPath({ customPath: config.authFilePath })
+            : previousLive && isCliSessionPath(previousLive.sourcePath)
+              ? previousLive.sourcePath
+              : getPrimaryCodeBuddyAuthPath()
+          try {
+            await deps.installCliSession(saved, destination)
+          } catch (error) {
+            throw new Error(`写入 CodeBuddy CLI 凭证失败：${safeError(error, saved)}`)
+          }
+          await syncWorkBuddy(saved)
+          live = { ...saved, sourcePath: destination }
+          liveError = null
+          currentId = accountKey(live)
+          if (previousSaved && previousLive) {
+            const previousId = accountKey(previousLive)
+            if (previousId !== currentId) {
+              const previousState = stateFor(previousId)
+              previousState.saved = true
+              if (!previousState.auth || (previousSaved.lastRefreshTime ?? 0) >= (previousState.auth.lastRefreshTime ?? 0)) {
+                previousState.auth = previousSaved
+              }
+            }
+          }
+          const state = stateFor(currentId)
+          state.saved = true
+          state.auth = saved
+          state.renewError = null
+          state.nextRenewAttempt = 0
+          await refreshBalance(state, false)
+          const accountName = saved.accountName ?? currentId.split(':')[1]?.slice(0, 8) ?? 'CodeBuddy 账号'
+          message = `已登录并同步两端账号：${accountName}`
+          return { status: 'saved' as const, snapshot: snapshot(), accountId: currentId, accountName }
         })
       } catch (error) {
         throw new Error(safeError(error))
