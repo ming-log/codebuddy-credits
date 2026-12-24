@@ -351,7 +351,7 @@ describe('multi-account management and renewal', () => {
         [`account:${aliceId}`]: JSON.stringify(current.session),
         [`account:${bobId}`]: JSON.stringify(saved.session)
       },
-      settings: { autoCheckin: true, autoRenew: true }
+      settings: { autoCheckin: true, autoRenew: true, syncWorkBuddyDesktop: true }
     })
     workerModule.setRuntimeDepsForTest({
       schedulePoll: false, now: () => now, readAuth: async () => current,
@@ -396,6 +396,37 @@ describe('multi-account management and renewal', () => {
     assert.equal(renewals.length, 3)
     assert.ok(syncedWorkBuddy.length >= 2)
     assert.ok(syncedWorkBuddy.every(id => id === bobId))
+    await worker.deactivate()
+  })
+
+  test('skips WorkBuddy desktop credential sync during background renewal and switch by default', async () => {
+    let alice = sampleAccount('alice', MOCK_NOW_MS)
+    const bob = sampleAccount('bob', MOCK_NOW_MS, MOCK_NOW_MS - 86400000)
+    const aliceId = alice.accountId!
+    const bobId = bob.accountId!
+    const syncedWorkBuddy: string[] = []
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [aliceId, bobId] },
+      secrets: {
+        [`account:${aliceId}`]: JSON.stringify(alice.session),
+        [`account:${bobId}`]: JSON.stringify(bob.session)
+      },
+      settings: { autoCheckin: false, autoRenew: true }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false, now: () => MOCK_NOW_MS,
+      readAuth: async () => alice,
+      replaceCurrentSession: async (_previous, next) => { alice = { ...next, sourcePath: alice.sourcePath } },
+      syncWorkBuddy: async auth => { syncedWorkBuddy.push(auth.accountId!) },
+      renewAuth: async auth => sampleAccount(auth.accountName!, MOCK_NOW_MS),
+      fetchBalance: async () => ({ credits: 100, formatted: '100' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    await worker.request('accounts.action', { action: 'switch', id: bobId })
+    assert.deepEqual(syncedWorkBuddy, [])
+    assert.equal((await worker.request('accounts.list', {})).message, '已切换账号')
     await worker.deactivate()
   })
 
@@ -636,7 +667,7 @@ describe('multi-account management and renewal', () => {
     await worker.deactivate()
   })
 
-  test('logs in through the panel bridge and saves the fetched account', async () => {
+  test('logs in through the panel bridge and syncs WorkBuddy only when opted in', async () => {
     const loginAuth = parseAuthSession({
       account: { uid: 'login-user', nickname: '登录用户' },
       auth: {
@@ -648,55 +679,60 @@ describe('multi-account management and renewal', () => {
         lastRefreshTime: MOCK_NOW_MS
       }
     }, '插件登录')
-    const host = mockHost({ settings: { autoCheckin: false, autoRenew: false } })
-    let pollCount = 0
-    const installed: Array<{ accountId?: string; destination: string }> = []
-    const syncedWorkBuddy: string[] = []
-    workerModule.setRuntimeDepsForTest({
-      schedulePoll: false,
-      now: () => MOCK_NOW_MS,
-      readAuth: async () => { throw new Error('未登录 CLI') },
-      startLogin: async () => ({
-        state: 'state-1',
-        authUrl: 'https://www.codebuddy.cn/login?platform=CLI&state=state-1'
-      }),
-      waitLogin: async state => {
-        assert.equal(state, 'state-1')
-        pollCount++
-        return pollCount === 1 ? { status: 'pending' } : { status: 'success', auth: loginAuth }
-      },
-      fetchBalance: async () => ({ credits: 432.1, formatted: '432.1' }),
-      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
-      installCliSession: async (auth, destination) => {
-        installed.push({ accountId: auth.accountId, destination })
-      },
-      syncWorkBuddy: async auth => { syncedWorkBuddy.push(auth.accountId!) }
-    })
-    const worker = await mountWorker(workerModule, { host })
-    const started = await worker.request('accounts.loginStart', {})
-    assert.equal(started.state, 'state-1')
-    assert.deepEqual(await worker.request('accounts.loginPoll', { state: 'state-1' }), { status: 'pending' })
-    const saved = await worker.request('accounts.loginPoll', { state: 'state-1' })
-    assert.equal(saved.status, 'saved')
-    if (saved.status !== 'saved') return
-    assert.equal(saved.accountId, loginAuth.accountId)
-    assert.equal(saved.accountName, '登录用户')
-    const view = saved.snapshot.accounts.find(account => account.id === loginAuth.accountId)
-    assert.equal(view?.saved, true)
-    assert.equal(view?.current, true)
-    assert.equal(view?.name, '登录用户')
-    assert.equal(view?.balance, '432.1')
-    assert.equal(saved.snapshot.message, '已登录并同步两端账号：登录用户')
-    assert.equal(installed.length, 1)
-    assert.equal(installed[0].accountId, loginAuth.accountId)
-    assert.ok(installed[0].destination.endsWith('Tencent-Cloud.coding-copilot.info'))
-    assert.deepEqual(syncedWorkBuddy, [loginAuth.accountId])
-    assert.deepEqual(host.data().storage[ACCOUNT_IDS_KEY], [loginAuth.accountId])
-    assert.equal(
-      JSON.parse(String(host.data().secrets[`account:${loginAuth.accountId}`])).auth.accessToken,
-      'login-access'
-    )
-    await worker.deactivate()
+    for (const syncWorkBuddyDesktop of [false, true]) {
+      const host = mockHost({ settings: { autoCheckin: false, autoRenew: false, syncWorkBuddyDesktop } })
+      let pollCount = 0
+      const installed: Array<{ accountId?: string; destination: string }> = []
+      const syncedWorkBuddy: string[] = []
+      workerModule.setRuntimeDepsForTest({
+        schedulePoll: false,
+        now: () => MOCK_NOW_MS,
+        readAuth: async () => { throw new Error('未登录 CLI') },
+        startLogin: async () => ({
+          state: 'state-1',
+          authUrl: 'https://www.codebuddy.cn/login?platform=CLI&state=state-1'
+        }),
+        waitLogin: async state => {
+          assert.equal(state, 'state-1')
+          pollCount++
+          return pollCount === 1 ? { status: 'pending' } : { status: 'success', auth: loginAuth }
+        },
+        fetchBalance: async () => ({ credits: 432.1, formatted: '432.1' }),
+        fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+        installCliSession: async (auth, destination) => {
+          installed.push({ accountId: auth.accountId, destination })
+        },
+        syncWorkBuddy: async auth => { syncedWorkBuddy.push(auth.accountId!) }
+      })
+      const worker = await mountWorker(workerModule, { host })
+      const started = await worker.request('accounts.loginStart', {})
+      assert.equal(started.state, 'state-1')
+      assert.deepEqual(await worker.request('accounts.loginPoll', { state: 'state-1' }), { status: 'pending' })
+      const saved = await worker.request('accounts.loginPoll', { state: 'state-1' })
+      assert.equal(saved.status, 'saved')
+      if (saved.status !== 'saved') return
+      assert.equal(saved.accountId, loginAuth.accountId)
+      assert.equal(saved.accountName, '登录用户')
+      const view = saved.snapshot.accounts.find(account => account.id === loginAuth.accountId)
+      assert.equal(view?.saved, true)
+      assert.equal(view?.current, true)
+      assert.equal(view?.name, '登录用户')
+      assert.equal(view?.balance, '432.1')
+      assert.equal(
+        saved.snapshot.message,
+        syncWorkBuddyDesktop ? '已登录并同步两端账号：登录用户' : '已登录账号：登录用户'
+      )
+      assert.equal(installed.length, 1)
+      assert.equal(installed[0].accountId, loginAuth.accountId)
+      assert.ok(installed[0].destination.endsWith('Tencent-Cloud.coding-copilot.info'))
+      assert.deepEqual(syncedWorkBuddy, syncWorkBuddyDesktop ? [loginAuth.accountId] : [])
+      assert.deepEqual(host.data().storage[ACCOUNT_IDS_KEY], [loginAuth.accountId])
+      assert.equal(
+        JSON.parse(String(host.data().secrets[`account:${loginAuth.accountId}`])).auth.accessToken,
+        'login-access'
+      )
+      await worker.deactivate()
+    }
   })
 })
 
@@ -874,6 +910,7 @@ describe('config helpers', () => {
     assert.equal(defaults.autoCheckin, true)
     assert.equal(defaults.autoActivity, true)
     assert.equal(defaults.autoTravel, true)
+    assert.equal(defaults.syncWorkBuddyDesktop, false)
     assert.equal(defaults.notifyOnCheckin, true)
     assert.equal(defaults.authFilePath, '')
 
@@ -885,6 +922,7 @@ describe('config helpers', () => {
       autoCheckin: false,
       autoActivity: false,
       autoTravel: false,
+      syncWorkBuddyDesktop: true,
       notifyOnCheckin: false,
       authFilePath: '  ~/custom.info  '
     })
@@ -895,6 +933,7 @@ describe('config helpers', () => {
     assert.equal(custom.autoCheckin, false)
     assert.equal(custom.autoActivity, false)
     assert.equal(custom.autoTravel, false)
+    assert.equal(custom.syncWorkBuddyDesktop, true)
     assert.equal(custom.notifyOnCheckin, false)
     assert.equal(custom.authFilePath, '~/custom.info')
   })

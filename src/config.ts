@@ -17,6 +17,7 @@ export interface PluginConfig {
   autoActivity: boolean
   autoTravel: boolean
   autoRenew: boolean
+  syncWorkBuddyDesktop: boolean
   notifyOnCheckin: boolean
   authFilePath: string
 }
@@ -80,6 +81,7 @@ export const DEFAULT_CONFIG: PluginConfig = {
   autoActivity: true,
   autoTravel: true,
   autoRenew: true,
+  syncWorkBuddyDesktop: false,
   notifyOnCheckin: true,
   authFilePath: ''
 }
@@ -125,6 +127,11 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
       ? source.notifyOnCheckin
       : DEFAULT_CONFIG.notifyOnCheckin
 
+  const syncWorkBuddyDesktop =
+    typeof source.syncWorkBuddyDesktop === 'boolean'
+      ? source.syncWorkBuddyDesktop
+      : DEFAULT_CONFIG.syncWorkBuddyDesktop
+
   const authFilePath =
     typeof source.authFilePath === 'string' ? source.authFilePath.trim() : DEFAULT_CONFIG.authFilePath
 
@@ -137,6 +144,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
     autoActivity,
     autoTravel,
     autoRenew: typeof source.autoRenew === 'boolean' ? source.autoRenew : DEFAULT_CONFIG.autoRenew,
+    syncWorkBuddyDesktop,
     notifyOnCheckin,
     authFilePath
   }

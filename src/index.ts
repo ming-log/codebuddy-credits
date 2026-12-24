@@ -254,6 +254,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   const syncWorkBuddy = async (auth: AuthInfo) => {
+    if (!config.syncWorkBuddyDesktop) return
     try {
       await deps.syncWorkBuddy(auth)
     } catch (error) {
@@ -906,7 +907,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             await deps.replaceCurrentSession(live, state.auth!)
           }
           await syncWorkBuddy(state.auth!)
-          message = '已切换账号并同步 WorkBuddy 桌面端'
+          message = config.syncWorkBuddyDesktop ? '已切换账号并同步 WorkBuddy 桌面端' : '已切换账号'
           break
         case 'checkin':
           message = await checkinAccount(state, true)
@@ -1040,7 +1041,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           state.nextRenewAttempt = 0
           await refreshBalance(state, false)
           const accountName = saved.accountName ?? currentId.split(':')[1]?.slice(0, 8) ?? 'CodeBuddy 账号'
-          message = `已登录并同步两端账号：${accountName}`
+          message = config.syncWorkBuddyDesktop ? `已登录并同步两端账号：${accountName}` : `已登录账号：${accountName}`
           return { status: 'saved' as const, snapshot: snapshot(), accountId: currentId, accountName }
         })
       } catch (error) {

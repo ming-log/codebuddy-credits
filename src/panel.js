@@ -1253,7 +1253,7 @@ function accountEditor(account) {
 function confirmationBlock(action) {
   const box = element('div', undefined, 'confirmation')
   box.append(element('p', action.action === 'switch'
-    ? '请先退出正在运行的 CodeBuddy CLI 会话并关闭 WorkBuddy 桌面端，再确认切换；切换后会同步两端凭证。'
+    ? '请先退出正在运行的 CodeBuddy CLI 会话并关闭 WorkBuddy 桌面端，再确认切换；切换会替换 CodeBuddy CLI 凭证，若已在设置中开启 WorkBuddy 桌面端同步，也会同时更新两端。'
     : '移除后将停止管理这个账号的签到和凭证续期。'))
   const actions = element('div', undefined, 'confirmation-actions')
   actions.append(button(action.action === 'switch' ? '确认切换' : '确认移除',
@@ -1708,7 +1708,7 @@ function render() {
       }))
     } else {
       empty.append(element('strong', '还没有保存的账号'))
-      empty.append(element('p', '点击上方「登录账号」直接登录 CodeBuddy 并同步两端凭证，或登录 CLI 后点击「保存当前」、导入已有凭证文件。'))
+      empty.append(element('p', '点击上方「登录账号」直接登录 CodeBuddy 并保存凭证；若已在插件设置中开启 WorkBuddy 桌面端同步，登录和切换时会同时更新两端。或登录 CLI 后点击「保存当前」、导入已有凭证文件。'))
     }
     accountList.append(empty)
     return
@@ -1771,7 +1771,7 @@ function renderLoginPanel() {
   const starting = login.phase === 'starting'
   loginText.textContent = starting
     ? '正在创建 CodeBuddy 登录会话…'
-    : login.note ?? '请在浏览器完成 CodeBuddy 登录，完成后会自动获取凭证并保存、同步两端账号。'
+    : login.note ?? '请在浏览器完成 CodeBuddy 登录，完成后会自动获取凭证并保存。'
   loginOpenButton.disabled = starting || !login.authUrl
   loginCopyButton.disabled = starting || !login.authUrl
   loginCancelButton.disabled = false
@@ -1795,7 +1795,7 @@ async function tryOpenLoginUrl(attempt, manual = false) {
       renderLoginPanel()
       if (manual) setStatus('浏览器未打开，请重试或复制登录链接')
     } else if (manual) {
-      attempt.note = '已重新打开登录页面，请完成登录；完成后会自动保存并同步两端账号。'
+      attempt.note = '已重新打开登录页面，请完成登录；完成后会自动保存凭证。'
       renderLoginPanel()
     }
   } catch {
@@ -1826,7 +1826,7 @@ async function pollLogin(attempt) {
       login = null
       renderLoginPanel()
       render()
-      setStatus(`已登录并同步两端账号：${result.accountName}`)
+      setStatus(result.snapshot.message ?? `已登录账号：${result.accountName}`)
       return
     } catch (error) {
       if (login !== attempt || attempt.controller.signal.aborted) return
@@ -1865,7 +1865,7 @@ async function startLogin() {
     attempt.phase = 'waiting'
     attempt.startedAt = Date.now()
     renderLoginPanel()
-    setStatus('请在浏览器完成 CodeBuddy 登录，完成后会自动同步两端账号')
+    setStatus('请在浏览器完成 CodeBuddy 登录，完成后会自动保存凭证')
     void tryOpenLoginUrl(attempt)
     void pollLogin(attempt)
   } catch (error) {
