@@ -4,7 +4,9 @@ import {
   fetchActivityLottery, drawActivityLottery, fetchBuddyInfo, fetchCheckinStatus, fetchCreditBalance, fetchCreditUsage,
   fetchInviteInfo, fetchInviteRecords, fetchTravelConfig, fetchTravelStatus,
   renewAuth, shouldRenewAuth, submitDailyCheckin, useActivityMakeupCard, type ActivityStatusResult,
-  type ApiRequestOptions, type CheckinStatusResult, type DailyCheckinResult, type FetchBalanceOptions,
+  startCodeBuddyLogin, waitForCodeBuddyLogin,
+  type ApiRequestOptions, type CheckinStatusResult, type CodeBuddyLoginWaitOptions, type CodeBuddyLoginWaitResult,
+  type DailyCheckinResult, type FetchBalanceOptions,
   type FetchBalanceResult, type TravelClaimResult, type TravelConfigResult
 } from './api.ts'
 import { triggerActivityChat } from './activity.ts'
@@ -14,7 +16,8 @@ import { openAccountsPanel } from './open-panel.ts'
 import { parseStoredCreditPackages, resolvePlanInfo, summarizeCreditPackages, type CreditPackage } from './packages.ts'
 import type {
   AccountAction, AccountInvite, AccountMetaInput, AccountSnapshot, AccountView, ActivityCalendar,
-  ActivityLottery, ActivityLotteryDrawResult, CreditUsagePage, InviteRecords, TravelBuddy, TravelLocation, TravelStatus, TravelView
+  ActivityLottery, ActivityLotteryDrawResult, CodeBuddyLoginStart, CreditUsagePage, InviteRecords,
+  TravelBuddy, TravelLocation, TravelStatus, TravelView
 } from './protocol.ts'
 import {
   buildTooltip, CHECKIN_COMMAND_ID,
@@ -56,6 +59,8 @@ export interface RuntimeDeps {
   fetchInvite: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<AccountInvite>
   fetchInviteRecords: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<InviteRecords>
   renewAuth: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<AuthInfo>
+  startLogin: (options?: ApiRequestOptions) => Promise<CodeBuddyLoginStart>
+  waitLogin: (state: string, options?: CodeBuddyLoginWaitOptions) => Promise<CodeBuddyLoginWaitResult>
   replaceCurrentSession: (current: AuthInfo, next: AuthInfo) => Promise<void>
   previousBackupPaths: () => Promise<string[]>
   openPanel: (signal: AbortSignal) => Promise<void>
@@ -87,6 +92,8 @@ const DEFAULT_RUNTIME_DEPS: RuntimeDeps = {
   fetchInvite: fetchInviteInfo,
   fetchInviteRecords,
   renewAuth,
+  startLogin: startCodeBuddyLogin,
+  waitLogin: waitForCodeBuddyLogin,
   replaceCurrentSession,
   previousBackupPaths,
   openPanel: openAccountsPanel,
@@ -189,6 +196,24 @@ function safeError(error: unknown, auth?: AuthInfo | null): string {
     if (secret) message = message.split(secret).join('[redacted]')
   }
   return message.slice(0, 500)
+}
+
+function combineAbortSignals(first: AbortSignal, second: AbortSignal): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (first.aborted || second.aborted) {
+    controller.abort()
+  } else {
+    first.addEventListener('abort', abort, { once: true })
+    second.addEventListener('abort', abort, { once: true })
+  }
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      first.removeEventListener('abort', abort)
+      second.removeEventListener('abort', abort)
+    }
+  }
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -935,6 +960,46 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }),
     orca.panels.handle('accounts.list', () => snapshot()),
+    orca.panels.handle('accounts.loginStart', async () => {
+      try {
+        return await deps.startLogin(requestOptions)
+      } catch (error) {
+        throw new Error(safeError(error))
+      }
+    }),
+    orca.panels.handle('accounts.loginPoll', async (input, context) => {
+      if (!input || typeof input.state !== 'string' || !input.state.trim()) throw new Error('登录会话无效')
+      const combined = combineAbortSignals(lifecycle.signal, context.signal)
+      try {
+        const result = await deps.waitLogin(input.state.trim(), {
+          ...requestOptions,
+          signal: combined.signal,
+          waitTimeoutMs: 20_000,
+          timeoutMs: 8_000
+        })
+        if (result.status === 'pending') return { status: 'pending' as const }
+        const auth = result.auth
+        if (!auth.accountId) throw new Error('登录账号缺少 UID')
+        return await enqueue(async () => {
+          const saved = await vault.save(auth)
+          await scanAccounts()
+          const accountId = saved.accountId ?? auth.accountId!
+          const state = states.get(accountId)
+          if (state) {
+            state.saved = true
+            state.auth = saved
+            await refreshBalance(state, false)
+          }
+          const accountName = saved.accountName ?? accountId.split(':')[1]?.slice(0, 8) ?? 'CodeBuddy 账号'
+          message = `已登录并保存账号：${accountName}`
+          return { status: 'saved' as const, snapshot: snapshot(), accountId, accountName }
+        })
+      } catch (error) {
+        throw new Error(safeError(error))
+      } finally {
+        combined.dispose()
+      }
+    }),
     orca.panels.handle('accounts.export', async input => {
       if (!input || typeof input.id !== 'string') throw new Error('请选择要导出的账号')
       const auth = await vault.get(input.id)

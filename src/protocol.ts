@@ -33,6 +33,15 @@ export type AccountSnapshot = {
   message: string | null
 }
 
+export type CodeBuddyLoginStart = {
+  state: string
+  authUrl: string
+}
+
+export type CodeBuddyLoginPollResult =
+  | { status: 'pending' }
+  | { status: 'saved'; snapshot: AccountSnapshot; accountId: string; accountName: string }
+
 export type AccountAction = {
   action: 'refresh' | 'save' | 'import' | 'importBackups' | 'switch' | 'remove' | 'checkin' | 'activity' | 'renew' | 'travel'
   id?: string
@@ -210,6 +219,8 @@ declare module 'orca' {
   interface PluginRequests {
     'accounts.list': { input: Record<string, never>; output: AccountSnapshot }
     'accounts.action': { input: AccountAction; output: AccountSnapshot }
+    'accounts.loginStart': { input: Record<string, never>; output: CodeBuddyLoginStart }
+    'accounts.loginPoll': { input: { state: string }; output: CodeBuddyLoginPollResult }
     'accounts.updateMeta': { input: AccountMetaInput; output: AccountSnapshot }
     'accounts.invite': { input: { id: string }; output: AccountInvite }
     'accounts.inviteRecords': { input: { id: string }; output: InviteRecords }

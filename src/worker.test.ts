@@ -3,6 +3,8 @@ import type { execFile as ExecFileFn } from 'node:child_process'
 import {
   AuthRejectedError,
   buildUserAgent,
+  CODEBUDDY_LOGIN_ACCOUNT_PENDING_CODE,
+  CODEBUDDY_LOGIN_PENDING_CODE,
   claimTravelReward,
   departTravel,
   fetchActivityCalendar,
@@ -20,8 +22,10 @@ import {
   drawActivityLottery,
   renewAuth,
   shouldRenewAuth,
+  startCodeBuddyLogin,
   submitDailyCheckin,
-  useActivityMakeupCard
+  useActivityMakeupCard,
+  waitForCodeBuddyLogin
 } from './api.ts'
 import { ACTIVITY_CHAT_MODEL, ACTIVITY_CHAT_PROMPT, triggerActivityChat } from './activity.ts'
 import { expandHome, getCandidateAuthPaths, parseAuthSession, readCodeBuddyAuth, sanitizeDomain } from './auth.ts'
@@ -228,6 +232,100 @@ describe('multi-account management and renewal', () => {
     assert.equal(renewed.refreshToken, 'next-refresh')
     assert.equal(renewed.expiresAt, MOCK_NOW_MS + 28 * 86400000)
     assert.equal(shouldRenewAuth(renewed, MOCK_NOW_MS), false)
+  })
+
+  test('starts a CodeBuddy login session with the CLI auth state endpoint', async () => {
+    let capturedUrl = ''
+    let capturedMethod = ''
+    const capturedHeaders: Headers[] = []
+    const result = await startCodeBuddyLogin({
+      fetchImpl: (async (url, init) => {
+        capturedUrl = String(url)
+        capturedMethod = init?.method ?? ''
+        capturedHeaders.push(new Headers(init?.headers))
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { state: 'state-1', authUrl: 'https://www.codebuddy.cn/login?platform=CLI&state=state-1' }
+        }))
+      }) as typeof fetch
+    })
+    assert.equal(capturedUrl, 'https://www.codebuddy.cn/v2/plugin/auth/state?platform=CLI')
+    assert.equal(capturedMethod, 'POST')
+    assert.equal(capturedHeaders[0]?.get('X-No-Authorization'), 'true')
+    assert.equal(capturedHeaders[0]?.get('Authorization'), null)
+    assert.deepEqual(result, {
+      state: 'state-1',
+      authUrl: 'https://www.codebuddy.cn/login?platform=CLI&state=state-1'
+    })
+  })
+
+  test('polls a pending login, fetches the account, and builds a reusable session', async () => {
+    const calls: { url: string; headers: Headers }[] = []
+    let tokenCalls = 0
+    let accountCalls = 0
+    const fetchImpl = (async (url, init) => {
+      const requestUrl = String(url)
+      const headers = new Headers(init?.headers)
+      calls.push({ url: requestUrl, headers })
+      if (requestUrl.includes('/auth/token?state=state-1')) {
+        tokenCalls++
+        if (tokenCalls === 1) {
+          return new Response(JSON.stringify({ code: CODEBUDDY_LOGIN_PENDING_CODE, msg: 'login ing...' }))
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            accessToken: 'login-access',
+            refreshToken: 'login-refresh',
+            expiresIn: 2419200,
+            refreshExpiresIn: 2592000,
+            domain: 'www.codebuddy.cn'
+          }
+        }))
+      }
+      assert.equal(requestUrl, 'https://www.codebuddy.cn/v2/plugin/account')
+      accountCalls++
+      if (accountCalls === 1) {
+        return new Response(JSON.stringify({ code: CODEBUDDY_LOGIN_ACCOUNT_PENDING_CODE }))
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { uid: 'login-user', nickname: '登录用户', type: 'personal' }
+      }))
+    }) as typeof fetch
+    const result = await waitForCodeBuddyLogin('state-1', {
+      fetchImpl,
+      now: () => MOCK_NOW_MS,
+      waitTimeoutMs: 2000,
+      pollIntervalMs: 10
+    })
+    assert.equal(result.status, 'success')
+    if (result.status !== 'success') return
+    assert.equal(result.auth.accountId, 'www.codebuddy.cn:login-user')
+    assert.equal(result.auth.accountName, '登录用户')
+    assert.equal(result.auth.accessToken, 'login-access')
+    assert.equal(result.auth.refreshToken, 'login-refresh')
+    assert.equal(result.auth.domain, 'www.codebuddy.cn')
+    assert.equal(result.auth.expiresAt, MOCK_NOW_MS + 2419200 * 1000)
+    assert.equal(result.auth.refreshExpiresAt, MOCK_NOW_MS + 2592000 * 1000)
+    assert.equal(result.auth.lastRefreshTime, MOCK_NOW_MS)
+    const tokenRequest = calls.find(call => call.url.includes('/auth/token'))
+    assert.equal(tokenRequest?.headers.get('Authorization'), null)
+    const accountRequest = calls.find(call => call.url.endsWith('/account'))
+    assert.equal(accountRequest?.headers.get('Authorization'), 'Bearer login-access')
+    assert.equal(accountRequest?.headers.get('X-Domain'), 'www.codebuddy.cn')
+  })
+
+  test('returns pending when login wait elapses and maps server errors', async () => {
+    const pending = await waitForCodeBuddyLogin('state-2', {
+      fetchImpl: (async () => new Response(JSON.stringify({ code: CODEBUDDY_LOGIN_PENDING_CODE }))) as typeof fetch,
+      waitTimeoutMs: 1,
+      pollIntervalMs: 10
+    })
+    assert.deepEqual(pending, { status: 'pending' })
+    await assert.rejects(() => waitForCodeBuddyLogin('state-3', {
+      fetchImpl: (async () => new Response(JSON.stringify({ code: 11218, msg: 'state expired' }))) as typeof fetch
+    }), /state expired/)
   })
 
   test('signs each account once per Beijing day and saves rotated credentials across restart', async () => {
@@ -522,6 +620,57 @@ describe('multi-account management and renewal', () => {
     assert.deepEqual(view?.plan, { type: 'advanced', label: '高级版' })
     assert.equal(view?.packages.length, 2)
     assert.equal(view?.earliestExpiresAt, MOCK_NOW_MS + 2 * 86400000)
+    await worker.deactivate()
+  })
+
+  test('logs in through the panel bridge and saves the fetched account', async () => {
+    const loginAuth = parseAuthSession({
+      account: { uid: 'login-user', nickname: '登录用户' },
+      auth: {
+        domain: 'www.codebuddy.cn',
+        accessToken: 'login-access',
+        refreshToken: 'login-refresh',
+        expiresAt: MOCK_NOW_MS + 28 * 86400000,
+        refreshExpiresAt: MOCK_NOW_MS + 30 * 86400000,
+        lastRefreshTime: MOCK_NOW_MS
+      }
+    }, '插件登录')
+    const host = mockHost({ settings: { autoCheckin: false, autoRenew: false } })
+    let pollCount = 0
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => { throw new Error('未登录 CLI') },
+      startLogin: async () => ({
+        state: 'state-1',
+        authUrl: 'https://www.codebuddy.cn/login?platform=CLI&state=state-1'
+      }),
+      waitLogin: async state => {
+        assert.equal(state, 'state-1')
+        pollCount++
+        return pollCount === 1 ? { status: 'pending' } : { status: 'success', auth: loginAuth }
+      },
+      fetchBalance: async () => ({ credits: 432.1, formatted: '432.1' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    const started = await worker.request('accounts.loginStart', {})
+    assert.equal(started.state, 'state-1')
+    assert.deepEqual(await worker.request('accounts.loginPoll', { state: 'state-1' }), { status: 'pending' })
+    const saved = await worker.request('accounts.loginPoll', { state: 'state-1' })
+    assert.equal(saved.status, 'saved')
+    if (saved.status !== 'saved') return
+    assert.equal(saved.accountId, loginAuth.accountId)
+    assert.equal(saved.accountName, '登录用户')
+    const view = saved.snapshot.accounts.find(account => account.id === loginAuth.accountId)
+    assert.equal(view?.saved, true)
+    assert.equal(view?.name, '登录用户')
+    assert.equal(view?.balance, '432.1')
+    assert.deepEqual(host.data().storage[ACCOUNT_IDS_KEY], [loginAuth.accountId])
+    assert.equal(
+      JSON.parse(String(host.data().secrets[`account:${loginAuth.accountId}`])).auth.accessToken,
+      'login-access'
+    )
     await worker.deactivate()
   })
 })

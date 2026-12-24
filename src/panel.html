@@ -21,7 +21,11 @@
         </button>
       </header>
       <div class="toolbar">
-        <button id="save-current" class="btn primary" type="button">
+        <button id="login-account" class="btn primary" type="button" title="在插件内登录 CodeBuddy 并保存账号">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" /><path d="M10 17l5-5-5-5" /><path d="M15 12H3" /></svg>
+          登录账号
+        </button>
+        <button id="save-current" class="btn" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
           保存当前
         </button>
@@ -35,6 +39,17 @@
           导出全部
         </button>
       </div>
+      <section id="login-panel" class="login-panel" hidden aria-live="polite">
+        <div class="login-panel-copy">
+          <strong class="login-panel-title">登录 CodeBuddy</strong>
+          <p id="login-text" class="login-panel-text"></p>
+        </div>
+        <div class="login-panel-actions">
+          <button id="login-open" class="btn small primary" type="button">打开登录页面</button>
+          <button id="login-copy" class="btn small" type="button">复制链接</button>
+          <button id="login-cancel" class="btn small ghost" type="button">取消</button>
+        </div>
+      </section>
       <div class="filters">
         <label class="filter-field">
           <span>排序</span>

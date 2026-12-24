@@ -4,6 +4,12 @@ const listHeader = document.querySelector('#list-header')
 const accountCount = document.querySelector('#account-count')
 const accountTotal = document.querySelector('#account-total')
 const importInput = document.querySelector('#import-files')
+const loginButton = document.querySelector('#login-account')
+const loginPanel = document.querySelector('#login-panel')
+const loginText = document.querySelector('#login-text')
+const loginOpenButton = document.querySelector('#login-open')
+const loginCopyButton = document.querySelector('#login-copy')
+const loginCancelButton = document.querySelector('#login-cancel')
 const saveButton = document.querySelector('#save-current')
 const exportButton = document.querySelector('#export-all')
 const refreshButton = document.querySelector('#refresh')
@@ -14,6 +20,7 @@ const groupOptions = document.querySelector('#group-options')
 const SORT_KEY = 'codebuddy-credits.sort'
 const GROUP_KEY = 'codebuddy-credits.group'
 const SORT_MODES = ['expiry', 'current', 'balance', 'streak', 'group']
+const LOGIN_TIMEOUT_MS = 300000
 const ACTION_STATUS = {
   refresh: '正在刷新账号与套餐明细…',
   save: '正在保存当前账号…',
@@ -27,6 +34,8 @@ let accounts = []
 let busy = false
 let pending = null
 let editingId = null
+let login = null
+let loginAttempt = 0
 const packagePanelStates = new Map()
 const toolTabs = new Map()
 const inviteStates = new Map()
@@ -1666,6 +1675,7 @@ function render() {
   for (const id of [...expandedTools]) {
     if (!knownIds.has(id)) expandedTools.delete(id)
   }
+  loginButton.disabled = busy || login !== null
   saveButton.disabled = busy
   exportButton.disabled = busy || accounts.filter(account => account.saved).length === 0
   refreshButton.disabled = busy
@@ -1698,7 +1708,7 @@ function render() {
       }))
     } else {
       empty.append(element('strong', '还没有保存的账号'))
-      empty.append(element('p', '登录 CodeBuddy CLI 后点击上方「保存当前」，或导入已有凭证文件。'))
+      empty.append(element('p', '点击上方「登录账号」直接登录 CodeBuddy，或登录 CLI 后点击「保存当前」、导入已有凭证文件。'))
     }
     accountList.append(empty)
     return
@@ -1755,6 +1765,128 @@ async function runAction(action) {
   }
 }
 
+function renderLoginPanel() {
+  loginPanel.hidden = login === null
+  if (!login) return
+  const starting = login.phase === 'starting'
+  loginText.textContent = starting
+    ? '正在创建 CodeBuddy 登录会话…'
+    : login.note ?? '请在浏览器完成 CodeBuddy 登录，完成后会自动获取凭证并保存账号。'
+  loginOpenButton.disabled = starting || !login.authUrl
+  loginCopyButton.disabled = starting || !login.authUrl
+  loginCancelButton.disabled = false
+}
+
+async function tryOpenLoginUrl(attempt, manual = false) {
+  if (!attempt?.authUrl || login !== attempt) return
+  if (!orca.shell?.openExternal) {
+    attempt.note = '当前环境无法自动打开浏览器，请复制登录链接后在浏览器中打开。'
+    renderLoginPanel()
+    if (manual) setStatus('当前环境无法自动打开浏览器，请复制登录链接')
+    return
+  }
+  try {
+    const result = await orca.shell.openExternal(attempt.authUrl)
+    if (login !== attempt) return
+    if (result?.opened === false) {
+      attempt.note = result.reason === 'cancelled'
+        ? '已取消打开浏览器，可点击「打开登录页面」重试。'
+        : '浏览器未打开，请点击「打开登录页面」或复制链接。'
+      renderLoginPanel()
+      if (manual) setStatus('浏览器未打开，请重试或复制登录链接')
+    } else if (manual) {
+      attempt.note = '已重新打开登录页面，请完成登录；完成后会自动保存账号。'
+      renderLoginPanel()
+    }
+  } catch {
+    if (login !== attempt) return
+    attempt.note = '打开浏览器失败，请点击「打开登录页面」或复制链接。'
+    renderLoginPanel()
+    if (manual) setStatus('打开浏览器失败，请重试或复制登录链接')
+  }
+}
+
+async function pollLogin(attempt) {
+  while (login === attempt && attempt.phase === 'waiting') {
+    if (Date.now() - attempt.startedAt >= LOGIN_TIMEOUT_MS) {
+      login = null
+      renderLoginPanel()
+      render()
+      setStatus('登录超时，请重新点击「登录账号」')
+      return
+    }
+    try {
+      const result = await orca.plugin.request('accounts.loginPoll', { state: attempt.state }, {
+        timeoutMs: 120000,
+        signal: attempt.controller.signal
+      })
+      if (login !== attempt) return
+      if (result.status === 'pending') continue
+      accounts = result.snapshot.accounts
+      login = null
+      renderLoginPanel()
+      render()
+      setStatus(`已登录并保存账号：${result.accountName}`)
+      return
+    } catch (error) {
+      if (login !== attempt || attempt.controller.signal.aborted) return
+      login = null
+      renderLoginPanel()
+      render()
+      setStatus(`登录失败：${error.message}`)
+      return
+    }
+  }
+}
+
+async function startLogin() {
+  if (login) return
+  const attempt = {
+    id: ++loginAttempt,
+    phase: 'starting',
+    state: '',
+    authUrl: '',
+    startedAt: 0,
+    controller: new AbortController(),
+    note: null
+  }
+  login = attempt
+  renderLoginPanel()
+  render()
+  setStatus('正在创建 CodeBuddy 登录会话…')
+  try {
+    const started = await orca.plugin.request('accounts.loginStart', {}, {
+      timeoutMs: 30000,
+      signal: attempt.controller.signal
+    })
+    if (login !== attempt) return
+    attempt.state = started.state
+    attempt.authUrl = started.authUrl
+    attempt.phase = 'waiting'
+    attempt.startedAt = Date.now()
+    renderLoginPanel()
+    setStatus('请在浏览器完成 CodeBuddy 登录，完成后会自动保存账号')
+    void tryOpenLoginUrl(attempt)
+    void pollLogin(attempt)
+  } catch (error) {
+    if (login !== attempt) return
+    login = null
+    renderLoginPanel()
+    render()
+    setStatus(`登录失败：${error.message}`)
+  }
+}
+
+function cancelLogin() {
+  if (!login) return
+  const attempt = login
+  login = null
+  attempt.controller.abort()
+  renderLoginPanel()
+  render()
+  setStatus('已取消登录')
+}
+
 async function saveMeta(id, values) {
   busy = true
   setStatus('正在保存账号信息…')
@@ -1783,6 +1915,16 @@ async function loadAccounts() {
   }
 }
 
+loginButton.addEventListener('click', () => void startLogin())
+loginOpenButton.addEventListener('click', () => {
+  if (login) void tryOpenLoginUrl(login, true)
+})
+loginCopyButton.addEventListener('click', async () => {
+  if (!login?.authUrl) return
+  const ok = await copyText(login.authUrl)
+  setStatus(ok ? '登录链接已复制' : '复制失败，请手动复制')
+})
+loginCancelButton.addEventListener('click', cancelLogin)
 saveButton.addEventListener('click', () => runAction({ action: 'save' }))
 refreshButton.addEventListener('click', () => runAction({ action: 'refresh' }))
 sortSelect.addEventListener('change', () => {

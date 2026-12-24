@@ -21,6 +21,7 @@ import type {
   ActivityLotteryDraw,
   ActivityLotteryDrawResult,
   ActivityLotteryDrawStatus,
+  CodeBuddyLoginStart,
   CreditUsagePage,
   CreditUsageRecord,
   InviteRecord,
@@ -53,8 +54,17 @@ const TRAVEL_STATUS_PATH = '/activity/growth/buddy/travel/status'
 const TRAVEL_CONFIG_PATH = '/activity/growth/buddy/travel/config'
 const TRAVEL_DEPART_PATH = '/activity/growth/buddy/travel/depart'
 const TRAVEL_CLAIM_PATH = '/activity/growth/buddy/travel/claim'
+const CODEBUDDY_LOGIN_ORIGIN = 'https://www.codebuddy.cn'
+const CODEBUDDY_LOGIN_PREFIX = '/v2/plugin'
+const CODEBUDDY_LOGIN_PLATFORM = 'CLI'
+const CODEBUDDY_LOGIN_WAIT_MS = 20_000
+const CODEBUDDY_LOGIN_POLL_MS = 1_000
+const CODEBUDDY_LOGIN_REQUEST_TIMEOUT_MS = 8_000
+const CODEBUDDY_LOGIN_ACCOUNT_RETRIES = 5
 export const INVITE_LINK_BASE_URL = 'https://www.workbuddy.cn/events/invite'
 export const ALREADY_CHECKED_IN_CODE = 10001
+export const CODEBUDDY_LOGIN_PENDING_CODE = 11217
+export const CODEBUDDY_LOGIN_ACCOUNT_PENDING_CODE = 12151
 export const DEFAULT_TIMEOUT_MS = 8000
 export class AuthRejectedError extends Error {}
 export const AUTH_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -114,6 +124,224 @@ export async function renewAuth(auth: AuthInfo, options: ApiRequestOptions = {})
       expiresAt: expiry, refreshExpiresAt: refreshExpiry, lastRefreshTime: refreshedAt
     }
   }, auth.sourcePath)
+}
+
+export interface CodeBuddyLoginWaitOptions extends ApiRequestOptions {
+  waitTimeoutMs?: number
+  pollIntervalMs?: number
+}
+
+export type CodeBuddyLoginWaitResult =
+  | { status: 'pending' }
+  | { status: 'success'; auth: AuthInfo }
+
+function loginHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    Accept: 'application/json',
+    'Accept-Language': 'zh',
+    'User-Agent': 'CodeBuddy-CLI/1.0.0',
+    Origin: CODEBUDDY_LOGIN_ORIGIN,
+    Referer: `${CODEBUDDY_LOGIN_ORIGIN}/`,
+    'X-No-Authorization': 'true',
+    'X-No-User-Id': 'true',
+    'X-No-Enterprise-Id': 'true',
+    'X-No-Department-Info': 'true',
+    'X-No-Tenant-Id': 'true',
+    ...extra
+  }
+}
+
+function loginCode(body: Record<string, unknown> | null): number | null {
+  const raw = body?.code
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
+function loginError(body: Record<string, unknown> | null, fallback: string): Error {
+  const code = loginCode(body)
+  const message = typeof body?.msg === 'string'
+    ? body.msg.trim()
+    : typeof body?.message === 'string'
+      ? body.message.trim()
+      : ''
+  const detail = [code !== null ? `code=${code}` : '', message].filter(Boolean).join('，')
+  return new Error(detail ? `${fallback}（${detail}）` : fallback)
+}
+
+function validateLoginAuthUrl(raw: string): string {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error('登录接口返回了无效的登录地址')
+  }
+  if (url.protocol !== 'https:' || !(url.hostname === 'codebuddy.cn' || url.hostname.endsWith('.codebuddy.cn'))) {
+    throw new Error('登录地址域名不受支持')
+  }
+  return url.toString()
+}
+
+function normalizeLoginDomain(raw: unknown): string {
+  const domain = sanitizeDomain(raw == null || raw === '' ? DEFAULT_DOMAIN : raw)
+  if (domain !== DEFAULT_DOMAIN && domain !== 'codebuddy.cn') {
+    throw new Error('登录返回了不支持的账号域名')
+  }
+  return DEFAULT_DOMAIN
+}
+
+function buildLoginAuth(
+  token: Record<string, unknown>,
+  account: Record<string, unknown>,
+  options: ApiRequestOptions
+): AuthInfo {
+  const now = options.now ?? Date.now
+  const issuedAt = now()
+  const domain = normalizeLoginDomain(token.domain)
+  const expiresIn = toFiniteNumber(token.expiresIn)
+  const refreshExpiresIn = toFiniteNumber(token.refreshExpiresIn)
+  const expiresAt = toFiniteNumber(token.expiresAt) || (expiresIn > 0 ? issuedAt + expiresIn * 1000 : 0)
+  const refreshExpiresAt = toFiniteNumber(token.refreshExpiresAt) || (refreshExpiresIn > 0 ? issuedAt + refreshExpiresIn * 1000 : 0)
+  const auth = {
+    ...token,
+    domain,
+    lastRefreshTime: issuedAt,
+    ...(expiresAt > 0 ? { expiresAt } : {}),
+    ...(refreshExpiresAt > 0 ? { refreshExpiresAt } : {})
+  }
+  const parsed = parseAuthSession({
+    auth,
+    account,
+    accounts: [account],
+    allAccounts: [account]
+  }, '插件登录')
+  if (parsed.domain !== DEFAULT_DOMAIN || !parsed.accountId) {
+    throw new Error('登录返回的账号凭证无效')
+  }
+  return parsed
+}
+
+async function loginRequest(
+  method: HttpMethod,
+  endpointPath: string,
+  headers: Record<string, string>,
+  body: string | undefined,
+  options: ApiRequestOptions
+): Promise<JsonResponse> {
+  return requestRaw(method, `${CODEBUDDY_LOGIN_ORIGIN}${CODEBUDDY_LOGIN_PREFIX}${endpointPath}`, headers, body, {
+    ...options,
+    timeoutMs: options.timeoutMs ?? CODEBUDDY_LOGIN_REQUEST_TIMEOUT_MS
+  })
+}
+
+function waitForLoginPoll(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error('登录已取消'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    if (signal?.aborted) {
+      clearTimeout(timer)
+      reject(new Error('登录已取消'))
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export async function startCodeBuddyLogin(options: ApiRequestOptions = {}): Promise<CodeBuddyLoginStart> {
+  const response = await loginRequest(
+    'POST',
+    `/auth/state?platform=${CODEBUDDY_LOGIN_PLATFORM}`,
+    { ...loginHeaders(), 'Content-Type': 'application/json' },
+    '{}',
+    options
+  )
+  if (!response.ok) throw new Error(`创建登录会话失败 (HTTP ${response.status})`)
+  if (!response.body) throw new Error('登录接口返回了无法解析的 JSON')
+  if (loginCode(response.body) !== 0) throw loginError(response.body, '创建登录会话失败')
+  const data = asObject(response.body.data)
+  const state = typeof data?.state === 'string' ? data.state.trim() : ''
+  const authUrl = typeof data?.authUrl === 'string' ? data.authUrl.trim() : ''
+  if (!state || !authUrl) throw new Error('登录接口返回的登录信息不完整')
+  return { state, authUrl: validateLoginAuthUrl(authUrl) }
+}
+
+export async function waitForCodeBuddyLogin(
+  state: string,
+  options: CodeBuddyLoginWaitOptions = {}
+): Promise<CodeBuddyLoginWaitResult> {
+  const sessionState = state.trim()
+  if (!sessionState || sessionState.length > 256) throw new Error('登录会话无效')
+  const deadline = Date.now() + Math.max(0, options.waitTimeoutMs ?? CODEBUDDY_LOGIN_WAIT_MS)
+  const pollIntervalMs = Math.max(10, options.pollIntervalMs ?? CODEBUDDY_LOGIN_POLL_MS)
+  let token: Record<string, unknown> | null = null
+  let accountFailures = 0
+
+  while (true) {
+    if (options.signal?.aborted) throw new Error('登录已取消')
+    if (!token) {
+      const response = await loginRequest(
+        'GET',
+        `/auth/token?state=${encodeURIComponent(sessionState)}`,
+        loginHeaders(),
+        undefined,
+        options
+      )
+      if (response.status === 401 || response.status === 403) throw new Error('登录会话已过期，请重新登录')
+      if (!response.ok) throw new Error(`登录接口返回 HTTP ${response.status}`)
+      if (!response.body) throw new Error('登录接口返回了无法解析的 JSON')
+      const code = loginCode(response.body)
+      if (code !== CODEBUDDY_LOGIN_PENDING_CODE) {
+        const data = asObject(response.body.data)
+        const accessToken = typeof data?.accessToken === 'string' ? data.accessToken.trim() : ''
+        if (code === 0 && data && accessToken) token = data
+        else throw loginError(response.body, '获取登录凭证失败')
+      }
+    } else {
+      const domain = normalizeLoginDomain(token.domain)
+      const response = await loginRequest(
+        'GET',
+        '/account',
+        loginHeaders({
+          Authorization: `Bearer ${String(token.accessToken)}`,
+          'X-Domain': domain
+        }),
+        undefined,
+        options
+      )
+      if (response.status === 401 || response.status === 403) {
+        accountFailures++
+        if (accountFailures > CODEBUDDY_LOGIN_ACCOUNT_RETRIES) throw new Error('登录成功但获取账号信息失败，请重试')
+      } else if (!response.ok) {
+        throw new Error(`账号信息接口返回 HTTP ${response.status}`)
+      } else if (!response.body) {
+        throw new Error('账号信息接口返回了无法解析的 JSON')
+      } else {
+        const code = loginCode(response.body)
+        if (code !== CODEBUDDY_LOGIN_ACCOUNT_PENDING_CODE) {
+          const account = asObject(response.body.data)
+          const uid = typeof account?.uid === 'string' ? account.uid.trim() : ''
+          if (code === 0 && account && uid) {
+            return { status: 'success', auth: buildLoginAuth(token, account, options) }
+          }
+          throw loginError(response.body, '获取账号信息失败')
+        }
+      }
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await waitForLoginPoll(Math.min(pollIntervalMs, remaining), options.signal)
+  }
+  return { status: 'pending' }
 }
 
 export interface FetchBalanceResult {
