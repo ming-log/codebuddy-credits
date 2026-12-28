@@ -21,6 +21,11 @@ import type {
   ActivityLotteryDraw,
   ActivityLotteryDrawResult,
   ActivityLotteryDrawStatus,
+  ActivityRedeemResult,
+  ActivityRedeemTier,
+  ActivityRedeemTierKey,
+  ActivityRedeemTierStatus,
+  ActivityRedemptionStatus,
   CodeBuddyLoginStart,
   CreditUsagePage,
   CreditUsageRecord,
@@ -41,6 +46,7 @@ const INVITE_CODE_PATH = '/activity/workbuddy/invitation/v2/my-code'
 const INVITE_RECORDS_PATH = '/activity/workbuddy/invitation/v2/invite-records'
 const ACTIVITY_STATUS_PATH = '/activity/growth/heatmap'
 const ACTIVITY_STREAK_PATH = '/activity/growth/streak'
+const ACTIVITY_REDEEM_PATH = '/activity/growth/redeem'
 const ACTIVITY_MAKEUP_PATH = '/activity/growth/makeup-cards/use'
 const ACTIVITY_LOTTERY_SUMMARY_PATH = '/activity/growth/lottery/summary'
 const ACTIVITY_LOTTERY_DRAWS_PATH = '/activity/growth/lottery/draws'
@@ -936,11 +942,75 @@ interface ActivityHeatmapData {
   updatedAt: string | null
 }
 
-interface ActivityStreakData {
+export interface ActivityStreakData {
   streak: ActivityCalendar['streak']
   makeupCards: ActivityCalendar['makeupCards']
+  redemption: ActivityRedemptionStatus
   launchDate: string | null
   timezone: string | null
+}
+
+const ACTIVITY_REDEEM_TIER_ORDER: ActivityRedeemTierKey[] = ['7d', '14d', '28d']
+
+const ACTIVITY_REDEEM_TIER_DEFAULTS: Record<ActivityRedeemTierKey, {
+  name: string
+  days: number
+  credit: number
+  energy: number
+  cards: number
+  chances: number
+}> = {
+  '7d': { name: '入门档', days: 7, credit: 0, energy: 2, cards: 1, chances: 1 },
+  '14d': { name: '进阶档', days: 14, credit: 50, energy: 3, cards: 1, chances: 1 },
+  '28d': { name: '巅峰档', days: 28, credit: 150, energy: 5, cards: 1, chances: 1 }
+}
+
+function parseRedeemTierStatus(value: unknown): ActivityRedeemTierStatus {
+  const normalized = trimmedString(value)?.toLowerCase()
+  if (normalized === 'available' || normalized === 'claimed' || normalized === 'locked') {
+    return normalized
+  }
+  return 'locked'
+}
+
+function parseRedemptionStatus(raw: unknown): ActivityRedemptionStatus {
+  const source = asObject(raw)
+  const rawTierMap = new Map<ActivityRedeemTierKey, Record<string, unknown>>()
+  if (Array.isArray(source?.tiers)) {
+    for (const item of source.tiers) {
+      const entry = asObject(item)
+      const tier = trimmedString(entry?.tier) as ActivityRedeemTierKey | null
+      if (entry && tier && ACTIVITY_REDEEM_TIER_ORDER.includes(tier)) {
+        rawTierMap.set(tier, entry)
+      }
+    }
+  }
+  let countSum = 0
+  let claimedCount = 0
+  const tiers: ActivityRedeemTier[] = ACTIVITY_REDEEM_TIER_ORDER.map(tier => {
+    const fallback = ACTIVITY_REDEEM_TIER_DEFAULTS[tier]
+    const rawTier = rawTierMap.get(tier)
+    const status = parseRedeemTierStatus(source?.[`tier_${tier}_status`])
+    const count = Math.max(0, Math.round(toFiniteNumber(source?.[`tier_${tier}_count`], 0)))
+    countSum += count
+    if (status === 'claimed') claimedCount += 1
+    return {
+      tier,
+      name: fallback.name,
+      days: Math.max(1, Math.round(toFiniteNumber(rawTier?.days, fallback.days))),
+      credit: Math.max(0, toFiniteNumber(rawTier?.credit, fallback.credit)),
+      energy: Math.max(0, Math.round(toFiniteNumber(rawTier?.energy, fallback.energy))),
+      cards: Math.max(0, Math.round(toFiniteNumber(rawTier?.cards, fallback.cards))),
+      chances: Math.max(0, Math.round(toFiniteNumber(rawTier?.chances, fallback.chances))),
+      status,
+      count
+    }
+  })
+  return {
+    tiers,
+    monthRedeemedCount: Math.max(countSum, claimedCount),
+    remainingDays: Math.max(0, Math.round(toFiniteNumber(source?.remaining_days, 0)))
+  }
 }
 
 function parseActivityDate(value: unknown): string | null {
@@ -1027,7 +1097,7 @@ export async function fetchActivityStatus(
   return (await fetchActivityHeatmap(auth, options)).today
 }
 
-async function fetchActivityStreak(
+export async function fetchActivityStreak(
   auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
   options: ApiRequestOptions = {}
 ): Promise<ActivityStreakData> {
@@ -1079,9 +1149,78 @@ async function fetchActivityStreak(
       balance: Math.max(0, Math.round(toFiniteNumber(cardsObj?.balance, 0))),
       max: Math.max(0, Math.round(toFiniteNumber(cardsObj?.max, 4)))
     },
+    redemption: parseRedemptionStatus(data?.redemption_status),
     launchDate: parseActivityDate(data?.launch_date),
     timezone
   }
+}
+
+export async function redeemActivityTier(
+  auth: Pick<AuthInfo, 'accessToken' | 'domain' | 'expiresAt'>,
+  tier: ActivityRedeemTierKey,
+  options: ApiRequestOptions = {}
+): Promise<ActivityRedeemResult> {
+  if (!ACTIVITY_REDEEM_TIER_ORDER.includes(tier)) {
+    throw new Error('连登奖励档位无效')
+  }
+  const tierMeta = ACTIVITY_REDEEM_TIER_DEFAULTS[tier]
+  const tierLabel = `${tierMeta.name}（${tierMeta.days}天）`
+  const res = await postJson(
+    auth,
+    ACTIVITY_REDEEM_PATH,
+    options,
+    JSON.stringify({ tier, client_token: randomUUID() }),
+    true
+  )
+  if (res.ok && res.body?.code === 0) {
+    const data = asObject(res.body.data)
+    const creditGranted = Math.max(0, toFiniteNumber(data?.credit_granted ?? data?.creditGranted, 0))
+    const energyGranted = Math.max(0, Math.round(toFiniteNumber(data?.energy_granted ?? data?.energyGranted, 0)))
+    const cardsGranted = Math.max(0, Math.round(toFiniteNumber(data?.cards_granted ?? data?.cardsGranted, 0)))
+    const cardsOverflow = Math.max(0, Math.round(toFiniteNumber(data?.cards_overflow ?? data?.cardsOverflow, 0)))
+    const chancesGranted = Math.max(0, Math.round(toFiniteNumber(data?.chances_granted ?? data?.chancesGranted, 0)))
+    const granted: string[] = []
+    if (creditGranted > 0) granted.push(`+${formatCredit(creditGranted)} 积分`)
+    if (energyGranted > 0) granted.push(`+${energyGranted} 能量`)
+    if (cardsGranted > 0) granted.push(`+${cardsGranted} 张补登卡`)
+    if (chancesGranted > 0) granted.push(`+${chancesGranted} 次抽奖`)
+    const overflowNote = cardsOverflow > 0 ? `（补登卡已满，${cardsOverflow} 张未发放）` : ''
+    const detail = granted.length > 0 ? `：${granted.join(' · ')}` : ''
+    return {
+      tier,
+      cardsGranted,
+      cardsOverflow,
+      creditGranted,
+      energyGranted,
+      chancesGranted,
+      duplicate: false,
+      message: `已兑换${tierLabel}${detail}${overflowNote}`
+    }
+  }
+
+  const rawMessage = trimmedString(res.body?.msg) ?? ''
+  const lower = rawMessage.toLowerCase()
+  if (res.status === 409) {
+    if (lower.includes('duplicate')) {
+      return {
+        tier,
+        cardsGranted: 0,
+        cardsOverflow: 0,
+        creditGranted: 0,
+        energyGranted: 0,
+        chancesGranted: 0,
+        duplicate: true,
+        message: `${tierLabel}已兑换`
+      }
+    }
+    throw new Error(`本月已领取${tierLabel}奖励`)
+  }
+  if (res.status === 403) {
+    if (!rawMessage) throw new AuthRejectedError('登录凭证已过期或无权限，请重新登录 CodeBuddy')
+    throw new Error('连续登录天数不足，暂不可兑换该档奖励')
+  }
+  if (rawMessage) throw new Error(`兑换失败：${rawMessage}`)
+  throw new Error(`兑换奖励接口返回 HTTP ${res.status}`)
 }
 
 export async function fetchActivityCalendar(
@@ -1099,6 +1238,7 @@ export async function fetchActivityCalendar(
     updatedAt: heatmap.updatedAt,
     streak: streak.streak,
     makeupCards: streak.makeupCards,
+    redemption: streak.redemption,
     launchDate: streak.launchDate,
     timezone: streak.timezone
   }

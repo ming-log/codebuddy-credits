@@ -13,6 +13,7 @@ import {
   fetchActivityCalendar,
   fetchActivityLottery,
   fetchActivityStatus,
+  fetchActivityStreak,
   fetchBuddyInfo,
   fetchCheckinStatus,
   fetchCreditBalance,
@@ -23,6 +24,7 @@ import {
   fetchTravelStatus,
   INVITE_LINK_BASE_URL,
   drawActivityLottery,
+  redeemActivityTier,
   renewAuth,
   shouldRenewAuth,
   startCodeBuddyLogin,
@@ -46,13 +48,14 @@ import {
   parseActivityCache,
   parseBalanceCache,
   parseConfig,
+  parseRedeemCache,
   parseTravelCache,
   resolveTone,
   STATUS_BAR_ITEM_ID,
   STORAGE_CACHE_KEY,
   STORAGE_CHECKIN_KEY
 } from './config.ts'
-import type { ActivityLottery, CreditUsagePage, TravelBuddy, TravelLocation, TravelStatus } from './protocol.ts'
+import type { ActivityLottery, ActivityRedemptionStatus, CreditUsagePage, TravelBuddy, TravelLocation, TravelStatus } from './protocol.ts'
 import * as workerModule from './index.ts'
 
 const MOCK_NOW_MS = Date.UTC(2026, 11, 18, 3, 0, 0) // 2026-12-18 11:00:00 Beijing
@@ -83,6 +86,16 @@ const ACTIVE_ACTIVITY_STATUS = {
   statusText: '今日已活跃，继续点亮成长热力墙'
 }
 
+const SAMPLE_REDEMPTION_STATUS: ActivityRedemptionStatus = {
+  tiers: [
+    { tier: '7d', name: '入门档', days: 7, credit: 0, energy: 2, cards: 1, chances: 1, status: 'locked', count: 0 },
+    { tier: '14d', name: '进阶档', days: 14, credit: 50, energy: 3, cards: 1, chances: 1, status: 'locked', count: 0 },
+    { tier: '28d', name: '巅峰档', days: 28, credit: 150, energy: 5, cards: 1, chances: 1, status: 'locked', count: 0 }
+  ],
+  monthRedeemedCount: 0,
+  remainingDays: 2
+}
+
 const SAMPLE_ACTIVITY_CALENDAR = {
   cells: [
     { date: '2026-12-16', score: 0, hasNewBuddy: false },
@@ -94,8 +107,17 @@ const SAMPLE_ACTIVITY_CALENDAR = {
   updatedAt: '2026-12-18T02:00:00+08:00',
   streak: { days: 2, monthTotalDays: 5, nextTier: '7d', nextTierRemaining: 5, makeupDates: [] as string[] },
   makeupCards: { balance: 1, max: 4 },
+  redemption: SAMPLE_REDEMPTION_STATUS,
   launchDate: '2026-06-17',
   timezone: 'Asia/Shanghai'
+}
+
+const SAMPLE_ACTIVITY_STREAK = {
+  streak: SAMPLE_ACTIVITY_CALENDAR.streak,
+  makeupCards: SAMPLE_ACTIVITY_CALENDAR.makeupCards,
+  redemption: SAMPLE_REDEMPTION_STATUS,
+  launchDate: SAMPLE_ACTIVITY_CALENDAR.launchDate,
+  timezone: SAMPLE_ACTIVITY_CALENDAR.timezone
 }
 
 const SAMPLE_ACTIVITY_LOTTERY: ActivityLottery = {
@@ -193,6 +215,8 @@ beforeEach(() => {
     installCliSession: async () => {},
     syncWorkBuddy: async () => {},
     fetchActivityStatus: async () => ACTIVE_ACTIVITY_STATUS,
+    fetchActivityStreak: async () => SAMPLE_ACTIVITY_STREAK,
+    redeemActivityTier: async () => { throw new Error('unexpected redeemActivityTier') },
     triggerActivityChat: async () => {},
     fetchActivityCalendar: async () => SAMPLE_ACTIVITY_CALENDAR,
     useActivityMakeupCard: async () => {},
@@ -3182,6 +3206,295 @@ describe('buddy auto travel worker', () => {
     assert.equal(view.buddy?.name, '星际喵')
     assert.deepEqual(view.locations.map(location => location.id), [11, 1])
     assert.equal(view.autoTravel, false)
+    await worker.deactivate()
+  })
+})
+
+describe('streak reward redemption', () => {
+  test('parses redemption_status from streak API and handles redeem responses and errors', async () => {
+    const streak = await fetchActivityStreak(DEFAULT_MOCK_AUTH, {
+      now: () => MOCK_NOW_MS,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              streak: { days: 14, month_total_days: 14, next_tier: '28d', next_tier_remaining: 14, makeup_dates: [] },
+              makeup_cards: { balance: 4, max: 4 },
+              redemption_status: {
+                tier_7d_count: 1,
+                tier_14d_count: 0,
+                tier_28d_count: 0,
+                tier_7d_status: 'claimed',
+                tier_14d_status: 'available',
+                tier_28d_status: 'locked',
+                remaining_days: 14,
+                tiers: [
+                  { tier: '7d', days: 7, credit: 0, energy: 2, cards: 1, chances: 1 },
+                  { tier: '14d', days: 14, credit: 50, energy: 3, cards: 1, chances: 1 },
+                  { tier: '28d', days: 28, credit: 150, energy: 5, cards: 1, chances: 1 }
+                ]
+              },
+              launch_date: '2026-06-17',
+              timezone: 'Asia/Shanghai'
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as unknown as typeof fetch
+    })
+
+    assert.equal(streak.redemption.monthRedeemedCount, 1)
+    assert.equal(streak.redemption.remainingDays, 14)
+    assert.equal(streak.redemption.tiers[0].status, 'claimed')
+    assert.equal(streak.redemption.tiers[1].status, 'available')
+    assert.equal(streak.redemption.tiers[1].credit, 50)
+    assert.equal(streak.redemption.tiers[2].status, 'locked')
+
+    let capturedBody: Record<string, unknown> | null = null
+    const redeemed = await redeemActivityTier(DEFAULT_MOCK_AUTH, '14d', {
+      fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}'))
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              credit_granted: 50,
+              energy_granted: 3,
+              cards_granted: 0,
+              cards_overflow: 1,
+              chances_granted: 1
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }) as unknown as typeof fetch
+    })
+
+    assert.equal(capturedBody?.['tier'], '14d')
+    assert.equal(typeof capturedBody?.['client_token'], 'string')
+    assert.equal(redeemed.creditGranted, 50)
+    assert.equal(redeemed.cardsOverflow, 1)
+    assert.equal(redeemed.duplicate, false)
+    assert.match(redeemed.message, /\+50 积分/)
+    assert.match(redeemed.message, /补登卡已满/)
+
+    const duplicate = await redeemActivityTier(DEFAULT_MOCK_AUTH, '14d', {
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ code: 409, msg: 'duplicate client_token' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' }
+        })) as unknown as typeof fetch
+    })
+    assert.equal(duplicate.duplicate, true)
+
+    await assert.rejects(
+      () =>
+        redeemActivityTier(DEFAULT_MOCK_AUTH, '14d', {
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ code: 409, msg: 'already redeemed' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' }
+            })) as unknown as typeof fetch
+        }),
+      /本月已领取/
+    )
+
+    await assert.rejects(
+      () =>
+        redeemActivityTier(DEFAULT_MOCK_AUTH, '28d', {
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ code: 403, msg: 'streak not enough' }), {
+              status: 403,
+              headers: { 'Content-Type': 'application/json' }
+            })) as unknown as typeof fetch
+        }),
+      /连续登录天数不足/
+    )
+  })
+
+  test('parses cached redeem state safely', () => {
+    assert.equal(parseRedeemCache(null), null)
+    assert.equal(parseRedeemCache({ date: 'bad', updatedAt: 1 }), null)
+    const parsed = parseRedeemCache({
+      date: MOCK_TODAY,
+      streakDays: 14,
+      availableTiers: ['7d', '14d', 'invalid', '7d'],
+      claimedTiers: ['28d'],
+      checkedActive: true,
+      updatedAt: MOCK_NOW_MS
+    })
+    assert.deepEqual(parsed, {
+      date: MOCK_TODAY,
+      streakDays: 14,
+      availableTiers: ['7d', '14d'],
+      claimedTiers: ['28d'],
+      checkedActive: true,
+      updatedAt: MOCK_NOW_MS
+    })
+  })
+
+  test('auto-redeems available streak tiers, refreshes balance, and skips repeat checks today', async () => {
+    let streakCalls = 0
+    const redeemedTiers: string[] = []
+    let credits = 500
+    let activeToday = false
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => sampleAccount('alice', MOCK_NOW_MS),
+      fetchBalance: async () => ({ credits, formatted: String(credits) }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStatus: async () => ({ ...ACTIVE_ACTIVITY_STATUS, active: activeToday, score: activeToday ? 2 : 0 }),
+      triggerActivityChat: async () => {
+        activeToday = true
+      },
+      fetchActivityStreak: async () => {
+        streakCalls += 1
+        return {
+          ...SAMPLE_ACTIVITY_STREAK,
+          streak: { ...SAMPLE_ACTIVITY_STREAK.streak, days: activeToday ? 14 : 13 },
+          redemption: {
+            tiers: [
+              {
+                tier: '7d', name: '入门档', days: 7, credit: 0, energy: 2, cards: 1, chances: 1,
+                status: redeemedTiers.includes('7d') ? 'claimed' : 'available',
+                count: redeemedTiers.includes('7d') ? 1 : 0
+              },
+              {
+                tier: '14d', name: '进阶档', days: 14, credit: 50, energy: 3, cards: 1, chances: 1,
+                status: !activeToday ? 'locked' : redeemedTiers.includes('14d') ? 'claimed' : 'available',
+                count: redeemedTiers.includes('14d') ? 1 : 0
+              },
+              {
+                tier: '28d', name: '巅峰档', days: 28, credit: 150, energy: 5, cards: 1, chances: 1,
+                status: 'locked', count: 0
+              }
+            ],
+            monthRedeemedCount: redeemedTiers.length,
+            remainingDays: activeToday ? 14 : 13
+          }
+        }
+      },
+      redeemActivityTier: async (_auth, tier) => {
+        redeemedTiers.push(tier)
+        const creditGranted = tier === '14d' ? 50 : 0
+        credits += creditGranted
+        return {
+          tier,
+          cardsGranted: 1,
+          cardsOverflow: 0,
+          creditGranted,
+          energyGranted: tier === '14d' ? 3 : 2,
+          chancesGranted: 1,
+          duplicate: false,
+          message: `已兑换 ${tier}`
+        }
+      }
+    })
+
+    const host = mockHost({
+      settings: { autoCheckin: false, autoActivity: true, autoRedeem: true, autoTravel: false, autoRenew: false }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    assert.equal(activeToday, true)
+    assert.deepEqual(redeemedTiers, ['7d', '14d'])
+    assert.equal(streakCalls, 1)
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.credits, 550)
+    assert.deepEqual(account.redeemableTiers, [])
+
+    await worker.command('refresh')
+    assert.equal(streakCalls, 1)
+    await worker.deactivate()
+  })
+
+  test('exposes redeemable tiers when autoRedeem is off and supports manual panel redemption', async () => {
+    let redeemed = false
+    let credits = 500
+    let chances = 0
+
+    const currentRedemption = (): ActivityRedemptionStatus => ({
+      tiers: [
+        {
+          tier: '7d', name: '入门档', days: 7, credit: 0, energy: 2, cards: 1, chances: 1,
+          status: 'claimed', count: 1
+        },
+        {
+          tier: '14d', name: '进阶档', days: 14, credit: 50, energy: 3, cards: 1, chances: 1,
+          status: redeemed ? 'claimed' : 'available',
+          count: redeemed ? 1 : 0
+        },
+        {
+          tier: '28d', name: '巅峰档', days: 28, credit: 150, energy: 5, cards: 1, chances: 1,
+          status: 'locked', count: 0
+        }
+      ],
+      monthRedeemedCount: redeemed ? 2 : 1,
+      remainingDays: 14
+    })
+
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => sampleAccount('alice', MOCK_NOW_MS),
+      fetchBalance: async () => ({ credits, formatted: String(credits) }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS,
+      fetchActivityStreak: async () => ({
+        ...SAMPLE_ACTIVITY_STREAK,
+        streak: { ...SAMPLE_ACTIVITY_STREAK.streak, days: 14 },
+        redemption: currentRedemption()
+      }),
+      fetchActivityCalendar: async () => ({
+        ...SAMPLE_ACTIVITY_CALENDAR,
+        streak: { ...SAMPLE_ACTIVITY_CALENDAR.streak, days: 14 },
+        makeupCards: { balance: redeemed ? 2 : 1, max: 4 },
+        redemption: currentRedemption()
+      }),
+      fetchActivityLottery: async () => ({ ...SAMPLE_ACTIVITY_LOTTERY, chances }),
+      redeemActivityTier: async (_auth, tier) => {
+        assert.equal(tier, '14d')
+        redeemed = true
+        credits += 50
+        chances += 1
+        return {
+          tier,
+          cardsGranted: 1,
+          cardsOverflow: 0,
+          creditGranted: 50,
+          energyGranted: 3,
+          chancesGranted: 1,
+          duplicate: false,
+          message: '已兑换进阶档（14天）：+50 积分 · +3 能量 · +1 张补登卡 · +1 次抽奖'
+        }
+      }
+    })
+
+    const host = mockHost({
+      settings: { autoCheckin: false, autoActivity: false, autoRedeem: false, autoTravel: false, autoRenew: false }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+
+    let account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.deepEqual(account.redeemableTiers, ['14d'])
+    assert.equal(account.credits, 500)
+
+    const calendarBefore = await worker.request('accounts.calendar', { id: account.id })
+    assert.equal(calendarBefore.autoRedeem, false)
+    assert.equal(calendarBefore.redemption?.tiers[1].status, 'available')
+
+    const response = await worker.request('accounts.redeem', { id: account.id, tier: '14d' })
+    assert.match(response.message, /已兑换进阶档/)
+    assert.equal(response.calendar?.redemption?.tiers[1].status, 'claimed')
+    assert.equal(response.calendar?.makeupCards.balance, 2)
+    assert.equal(response.lottery?.chances, 1)
+
+    account = (await worker.request('accounts.list', {})).accounts[0]
+    assert.equal(account.credits, 550)
+    assert.deepEqual(account.redeemableTiers, [])
     await worker.deactivate()
   })
 })

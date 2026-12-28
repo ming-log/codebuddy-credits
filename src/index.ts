@@ -1,9 +1,10 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
   AuthRejectedError, canRenewAuth, claimTravelReward, departTravel, fetchActivityCalendar, fetchActivityStatus,
-  fetchActivityLottery, drawActivityLottery, fetchBuddyInfo, fetchCheckinStatus, fetchCreditBalance, fetchCreditUsage,
+  fetchActivityStreak, fetchActivityLottery, drawActivityLottery, fetchBuddyInfo, fetchCheckinStatus, fetchCreditBalance, fetchCreditUsage,
   fetchInviteInfo, fetchInviteRecords, fetchTravelConfig, fetchTravelStatus,
-  renewAuth, shouldRenewAuth, submitDailyCheckin, useActivityMakeupCard, type ActivityStatusResult,
+  redeemActivityTier, renewAuth, shouldRenewAuth, submitDailyCheckin, useActivityMakeupCard,
+  type ActivityStatusResult, type ActivityStreakData,
   startCodeBuddyLogin, waitForCodeBuddyLogin,
   type ApiRequestOptions, type CheckinStatusResult, type CodeBuddyLoginWaitOptions, type CodeBuddyLoginWaitResult,
   type DailyCheckinResult, type FetchBalanceOptions,
@@ -19,15 +20,16 @@ import { openAccountsPanel } from './open-panel.ts'
 import { parseStoredCreditPackages, resolvePlanInfo, summarizeCreditPackages, type CreditPackage } from './packages.ts'
 import type {
   AccountAction, AccountInvite, AccountMetaInput, AccountSnapshot, AccountView, ActivityCalendar,
-  ActivityLottery, ActivityLotteryDrawResult, CodeBuddyLoginStart, CreditUsagePage, InviteRecords,
+  ActivityLottery, ActivityLotteryDrawResult, ActivityRedeemResult, ActivityRedeemTierKey,
+  ActivityRedemptionStatus, CodeBuddyLoginStart, CreditUsagePage, InviteRecords,
   TravelBuddy, TravelLocation, TravelStatus, TravelView
 } from './protocol.ts'
 import {
   buildTooltip, CHECKIN_COMMAND_ID,
   DEFAULT_CONFIG, formatCredit, formatStatusText, getBeijingDateString, parseBalanceCache,
-  parseActivityCache, parseCheckinCache, parseConfig, parseTravelCache, REFRESH_COMMAND_ID, resolveTone,
+  parseActivityCache, parseCheckinCache, parseConfig, parseRedeemCache, parseTravelCache, REFRESH_COMMAND_ID, resolveTone,
   STATUS_BAR_ITEM_ID, STORAGE_CACHE_KEY, STORAGE_CHECKIN_KEY,
-  type ActivityCache, type BalanceCache, type CheckinCache, type PluginConfig, type TravelCache
+  type ActivityCache, type BalanceCache, type CheckinCache, type PluginConfig, type RedeemCache, type TravelCache
 } from './config.ts'
 
 const ERROR_COOLDOWN_MS = 10 * 60 * 1000
@@ -48,6 +50,8 @@ export interface RuntimeDeps {
   fetchCheckinStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<CheckinStatusResult>
   submitDailyCheckin: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<DailyCheckinResult>
   fetchActivityStatus: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<ActivityStatusResult>
+  fetchActivityStreak: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<ActivityStreakData>
+  redeemActivityTier: (auth: AuthInfo, tier: ActivityRedeemTierKey, options?: ApiRequestOptions) => Promise<ActivityRedeemResult>
   triggerActivityChat: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<void>
   fetchActivityCalendar: (auth: AuthInfo, options?: ApiRequestOptions) => Promise<ActivityCalendar>
   fetchActivityLottery: (auth: AuthInfo, page: number, pageSize: number, options?: ApiRequestOptions) => Promise<ActivityLottery>
@@ -83,6 +87,8 @@ const DEFAULT_RUNTIME_DEPS: RuntimeDeps = {
   fetchCheckinStatus,
   submitDailyCheckin,
   fetchActivityStatus,
+  fetchActivityStreak,
+  redeemActivityTier,
   triggerActivityChat,
   fetchActivityCalendar,
   fetchActivityLottery,
@@ -125,6 +131,7 @@ interface AccountState {
   balance: BalanceCache | null
   checkin: CheckinCache | null
   activity: ActivityCache | null
+  redeem: RedeemCache | null
   travel: TravelCache | null
   packages: CreditPackage[]
   packagesUpdatedAt: number
@@ -132,11 +139,13 @@ interface AccountState {
   balanceError: string | null
   checkinError: string | null
   activityError: string | null
+  redeemError: string | null
   travelError: string | null
   renewError: string | null
   nextCheckinAttempt: number
   nextActivityAttempt: number
   activityRecheckDelay: number
+  nextRedeemAttempt: number
   nextTravelAttempt: number
   nextRenewAttempt: number
   pendingRenewal?: AuthInfo
@@ -144,10 +153,30 @@ interface AccountState {
 
 function emptyState(): AccountState {
   return {
-    auth: null, saved: false, balance: null, checkin: null, activity: null, travel: null,
+    auth: null, saved: false, balance: null, checkin: null, activity: null, redeem: null, travel: null,
     packages: [], packagesUpdatedAt: 0, packagesError: null,
-    balanceError: null, checkinError: null, activityError: null, travelError: null, renewError: null,
-    nextCheckinAttempt: 0, nextActivityAttempt: 0, activityRecheckDelay: 0, nextTravelAttempt: 0, nextRenewAttempt: 0
+    balanceError: null, checkinError: null, activityError: null, redeemError: null, travelError: null, renewError: null,
+    nextCheckinAttempt: 0, nextActivityAttempt: 0, activityRecheckDelay: 0, nextRedeemAttempt: 0, nextTravelAttempt: 0, nextRenewAttempt: 0
+  }
+}
+
+const VALID_REDEEM_TIERS: ActivityRedeemTierKey[] = ['7d', '14d', '28d']
+
+function makeRedeemCache(
+  streakDays: number,
+  redemption: ActivityRedemptionStatus | undefined,
+  today: string,
+  checkedActive: boolean,
+  now: number
+): RedeemCache {
+  const tiers = redemption?.tiers ?? []
+  return {
+    date: today,
+    streakDays: Math.max(0, Math.round(streakDays)),
+    availableTiers: tiers.filter(item => item.status === 'available').map(item => item.tier),
+    claimedTiers: tiers.filter(item => item.status === 'claimed').map(item => item.tier),
+    checkedActive,
+    updatedAt: now
   }
 }
 
@@ -296,7 +325,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             travelLocationName: state.travel?.locationName ?? null,
             travelArriveAt: state.travel?.arriveAt ?? null,
             travelError: state.travelError,
-            error: state.renewError ?? state.checkinError ?? state.activityError ?? state.balanceError ?? state.packagesError
+            redeemableTiers: state.redeem?.date === today ? [...state.redeem.availableTiers] : [],
+            error: state.renewError ?? state.checkinError ?? state.activityError ?? state.redeemError ?? state.balanceError ?? state.packagesError
           }
         })
     }
@@ -336,6 +366,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           balance: state.balance ? { ...state.balance } : null,
           checkin: state.checkin ? { ...state.checkin } : null,
           activity: state.activity ? { ...state.activity } : null,
+          redeem: state.redeem
+            ? {
+                ...state.redeem,
+                availableTiers: [...state.redeem.availableTiers],
+                claimedTiers: [...state.redeem.claimedTiers]
+              }
+            : null,
           travel: state.travel ? { ...state.travel } : null,
           packages: state.packages.map(pkg => ({ ...pkg })),
           packagesUpdatedAt: state.packagesUpdatedAt
@@ -639,6 +676,87 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  const redeemAccount = async (state: AccountState, manual: boolean): Promise<string> => {
+    const auth = state.auth
+    if (!auth) return '账号凭证不可用'
+    const now = deps.now()
+    const today = getBeijingDateString(now)
+    const todayActive = state.activity?.date === today && state.activity.active
+    const cached = state.redeem?.date === today ? state.redeem : null
+    if (!manual) {
+      if (state.nextRedeemAttempt > now) return '连登奖励状态已更新'
+      if (cached && (cached.checkedActive || !todayActive)) {
+        if (cached.availableTiers.length === 0 || !config.autoRedeem) {
+          return cached.availableTiers.length > 0 ? '有可兑换的连登奖励' : '今日连登奖励状态已更新'
+        }
+      }
+    }
+    try {
+      const streakData = await deps.fetchActivityStreak(auth, requestOptions)
+      let cache = makeRedeemCache(streakData.streak.days, streakData.redemption, today, todayActive, deps.now())
+      const available = [...cache.availableTiers]
+      if (available.length === 0) {
+        state.redeem = cache
+        state.redeemError = null
+        state.nextRedeemAttempt = 0
+        return '暂无可兑换的连登奖励'
+      }
+      if (!manual && !config.autoRedeem) {
+        state.redeem = cache
+        state.redeemError = null
+        state.nextRedeemAttempt = 0
+        return `有 ${available.length} 档连登奖励可兑换`
+      }
+      const redeemedMessages: string[] = []
+      let creditGrantedTotal = 0
+      const remainingAvailable: ActivityRedeemTierKey[] = []
+      const claimed = new Set(cache.claimedTiers)
+      for (const tier of available) {
+        if (disposed) {
+          remainingAvailable.push(tier)
+          continue
+        }
+        try {
+          const result = await deps.redeemActivityTier(auth, tier, requestOptions)
+          claimed.add(tier)
+          creditGrantedTotal += result.creditGranted
+          if (!result.duplicate) redeemedMessages.push(result.message)
+        } catch (error) {
+          const text = safeError(error, auth)
+          if (text.includes('本月已领取')) {
+            claimed.add(tier)
+          } else {
+            remainingAvailable.push(tier)
+            state.redeemError = text
+            state.nextRedeemAttempt = deps.now() + ERROR_COOLDOWN_MS
+          }
+        }
+      }
+      cache = {
+        ...cache,
+        availableTiers: remainingAvailable,
+        claimedTiers: [...claimed],
+        updatedAt: deps.now()
+      }
+      state.redeem = cache
+      if (remainingAvailable.length === 0) {
+        state.redeemError = null
+        state.nextRedeemAttempt = 0
+      }
+      if (creditGrantedTotal > 0 && !disposed) {
+        await refreshBalance(state, true)
+      }
+      if (redeemedMessages.length > 0) return redeemedMessages.join('；')
+      return remainingAvailable.length > 0
+        ? `连登奖励兑换失败: ${state.redeemError ?? '请稍后重试'}`
+        : '连登奖励已全部领取'
+    } catch (error) {
+      state.redeemError = safeError(error, auth)
+      state.nextRedeemAttempt = deps.now() + ERROR_COOLDOWN_MS
+      return `连登奖励检查失败: ${state.redeemError}`
+    }
+  }
+
   const travelAccount = async (state: AccountState, manual: boolean, locationId?: number): Promise<string> => {
     const auth = state.auth
     if (!auth) return '账号凭证不可用'
@@ -798,6 +916,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       await checkinAccount(state, false)
       await activityAccount(state, false)
+      await redeemAccount(state, false)
       await travelAccount(state, false)
     }
     const current = stateFor(currentId)
@@ -946,6 +1065,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.balance = parseBalanceCache(raw.balance)
         state.checkin = parseCheckinCache(raw.checkin)
         state.activity = parseActivityCache(raw.activity)
+        state.redeem = parseRedeemCache(raw.redeem)
         state.travel = parseTravelCache(raw.travel)
         state.packages = parseStoredCreditPackages(raw.packages)
         state.packagesUpdatedAt = typeof raw.packagesUpdatedAt === 'number' && Number.isFinite(raw.packagesUpdatedAt)
@@ -1156,9 +1276,73 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const state = states.get(input.id)
       if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
       try {
-        return await deps.fetchActivityCalendar(state.auth, requestOptions)
+        const calendar = await deps.fetchActivityCalendar(state.auth, requestOptions)
+        if (calendar.redemption) {
+          const today = getBeijingDateString(deps.now())
+          state.redeem = makeRedeemCache(
+            calendar.streak.days,
+            calendar.redemption,
+            today,
+            calendar.today.date === today && calendar.today.active,
+            deps.now()
+          )
+        }
+        return { ...calendar, autoRedeem: config.autoRedeem }
       } catch (error) {
         throw new Error(safeError(error, state.auth))
+      }
+    }),
+    orca.panels.handle('accounts.redeem', async input => {
+      if (!input || typeof input.id !== 'string' || typeof input.tier !== 'string') {
+        throw new Error('兑换参数无效')
+      }
+      const tier = input.tier.trim() as ActivityRedeemTierKey
+      if (!VALID_REDEEM_TIERS.includes(tier)) throw new Error('连登奖励档位无效')
+      try {
+        return await enqueue(async () => {
+          await scanAccounts()
+          const state = states.get(input.id)
+          if (!state?.auth) throw new Error('账号凭证不可用，请先登录或保存该账号')
+          const result = await deps.redeemActivityTier(state.auth, tier, requestOptions)
+          if (result.creditGranted > 0) await refreshBalance(state, true)
+          const [calendar, lottery] = await Promise.all([
+            deps.fetchActivityCalendar(state.auth, requestOptions)
+              .then(data => ({ ...data, autoRedeem: config.autoRedeem }))
+              .catch(error => {
+                orca.log(`兑换后刷新活跃日历失败: ${safeError(error, state.auth)}`)
+                return null
+              }),
+            deps.fetchActivityLottery(state.auth, 1, LOTTERY_PAGE_SIZE, requestOptions).catch(error => {
+              orca.log(`兑换后刷新抽奖状态失败: ${safeError(error, state.auth)}`)
+              return null
+            })
+          ])
+          const today = getBeijingDateString(deps.now())
+          if (calendar?.redemption) {
+            state.redeem = makeRedeemCache(
+              calendar.streak.days,
+              calendar.redemption,
+              today,
+              calendar.today.date === today && calendar.today.active,
+              deps.now()
+            )
+          } else if (state.redeem) {
+            state.redeem = {
+              ...state.redeem,
+              availableTiers: state.redeem.availableTiers.filter(item => item !== tier),
+              claimedTiers: state.redeem.claimedTiers.includes(tier)
+                ? [...state.redeem.claimedTiers]
+                : [...state.redeem.claimedTiers, tier],
+              updatedAt: deps.now()
+            }
+          }
+          state.redeemError = null
+          state.nextRedeemAttempt = 0
+          message = result.message
+          return { message: result.message, result, calendar, lottery }
+        })
+      } catch (error) {
+        throw new Error(safeError(error, states.get(input.id)?.auth))
       }
     }),
     orca.panels.handle('accounts.lottery', async input => {
@@ -1223,7 +1407,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           await deps.useActivityMakeupCard(state.auth, date, requestOptions)
           let calendar: ActivityCalendar | null = null
           try {
-            calendar = await deps.fetchActivityCalendar(state.auth, requestOptions)
+            const refreshed = await deps.fetchActivityCalendar(state.auth, requestOptions)
+            calendar = { ...refreshed, autoRedeem: config.autoRedeem }
           } catch (error) {
             orca.log(`补签后刷新活跃日历失败: ${safeError(error, state.auth)}`)
           }
@@ -1235,6 +1420,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               triggered: state.activity?.date === today ? state.activity.triggered : false,
               ...(calendar.today.score > 0 ? { score: calendar.today.score } : {}),
               updatedAt: deps.now()
+            }
+            if (calendar.redemption) {
+              state.redeem = makeRedeemCache(
+                calendar.streak.days,
+                calendar.redemption,
+                today,
+                calendar.today.date === today && calendar.today.active,
+                deps.now()
+              )
             }
             state.activityError = null
             state.nextActivityAttempt = 0

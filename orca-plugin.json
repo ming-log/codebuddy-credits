@@ -133,6 +133,13 @@
         "default": true
       },
       {
+        "key": "autoRedeem",
+        "title": "启用连登奖励自动兑换",
+        "description": "按北京时间每天检查活跃地图连登奖励（7 / 14 / 28 天），达标后自动兑换积分、能量、补登卡与抽奖次数；关闭后仍可在活跃日历中手动兑换。",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "autoTravel",
         "title": "启用猫猫自动旅行",
         "description": "每天自动派出 Buddy 旅行（优先选择当前可用地点），到达后自动领取旅行奖励；需先在 WorkBuddy 中领养 Buddy。",

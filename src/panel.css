@@ -250,6 +250,30 @@ button.calendar-cell { appearance: none; font: inherit; font-size: 10px; }
 .calendar-note { margin-top: 7px; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--primary) 8%, transparent); color: var(--muted-fg); font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
 .calendar-note.is-error { background: color-mix(in srgb, var(--danger) 9%, transparent); color: var(--danger); }
 .calendar-footer { margin-top: 6px; color: var(--muted-fg); font-size: 9.5px; line-height: 1.4; }
+.calendar-redeem { margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border); }
+.redeem-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 8px; }
+.redeem-title-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.redeem-title { font-size: 11px; font-weight: 650; }
+.badge.redeem-available { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, var(--border)); background: color-mix(in srgb, var(--warning) 8%, transparent); }
+.badge.redeem.available { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, var(--border)); background: color-mix(in srgb, var(--warning) 8%, transparent); }
+.badge.redeem.available::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.redeem-auto { padding: 1px 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted-fg); font-size: 9.5px; white-space: nowrap; }
+.redeem-auto.is-on { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 30%, var(--border)); background: color-mix(in srgb, var(--primary) 6%, transparent); }
+.redeem-list { display: grid; gap: 5px; margin-top: 7px; }
+.redeem-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: color-mix(in srgb, var(--bg) 55%, var(--card)); }
+.redeem-item.is-available { border-color: color-mix(in srgb, var(--primary) 36%, var(--border)); background: color-mix(in srgb, var(--primary) 5%, var(--card)); }
+.redeem-item.is-claimed { opacity: .82; }
+.redeem-main { display: grid; gap: 2px; min-width: 0; }
+.redeem-tier-line { display: flex; align-items: center; gap: 5px; }
+.redeem-tier-name { color: var(--fg); font-size: 11px; font-weight: 650; }
+.redeem-tier-days { padding: 0 5px; border-radius: 999px; background: var(--muted); color: var(--muted-fg); font-size: 9.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.redeem-rewards { color: var(--muted-fg); font-size: 10px; line-height: 1.35; overflow-wrap: anywhere; }
+.redeem-state { flex: none; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.redeem-state.is-claimed { background: color-mix(in srgb, var(--primary) 10%, transparent); color: var(--primary); }
+.redeem-state.is-locked { background: var(--muted); color: var(--muted-fg); }
+.redeem-note { margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--primary) 8%, transparent); color: var(--muted-fg); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.redeem-note.is-error { background: color-mix(in srgb, var(--danger) 9%, transparent); color: var(--danger); }
+.redeem-footer { margin-top: 5px; color: var(--muted-fg); font-size: 9.5px; line-height: 1.4; }
 .calendar-lottery { margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border); }
 .lottery-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .lottery-title-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }

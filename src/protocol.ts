@@ -24,6 +24,7 @@ export type AccountView = {
   travelLocationName: string | null
   travelArriveAt: number | null
   travelError: string | null
+  redeemableTiers: ActivityRedeemTierKey[]
   error: string | null
 }
 
@@ -94,6 +95,39 @@ export type ActivityCalendarToday = {
   statusText: string | null
 }
 
+export type ActivityRedeemTierKey = '7d' | '14d' | '28d'
+
+export type ActivityRedeemTierStatus = 'available' | 'claimed' | 'locked'
+
+export type ActivityRedeemTier = {
+  tier: ActivityRedeemTierKey
+  name: string
+  days: number
+  credit: number
+  energy: number
+  cards: number
+  chances: number
+  status: ActivityRedeemTierStatus
+  count: number
+}
+
+export type ActivityRedemptionStatus = {
+  tiers: ActivityRedeemTier[]
+  monthRedeemedCount: number
+  remainingDays: number
+}
+
+export type ActivityRedeemResult = {
+  tier: ActivityRedeemTierKey
+  cardsGranted: number
+  cardsOverflow: number
+  creditGranted: number
+  energyGranted: number
+  chancesGranted: number
+  duplicate: boolean
+  message: string
+}
+
 export type ActivityCalendar = {
   cells: ActivityCalendarCell[]
   today: ActivityCalendarToday
@@ -107,6 +141,8 @@ export type ActivityCalendar = {
     makeupDates: string[]
   }
   makeupCards: { balance: number; max: number }
+  redemption?: ActivityRedemptionStatus
+  autoRedeem?: boolean
   launchDate: string | null
   timezone: string | null
 }
@@ -226,6 +262,7 @@ declare module 'orca' {
     'accounts.inviteRecords': { input: { id: string }; output: InviteRecords }
     'accounts.calendar': { input: { id: string }; output: ActivityCalendar }
     'accounts.makeup': { input: { id: string; date: string }; output: { calendar: ActivityCalendar | null; message: string } }
+    'accounts.redeem': { input: { id: string; tier: ActivityRedeemTierKey }; output: { message: string; result: ActivityRedeemResult; calendar: ActivityCalendar | null; lottery: ActivityLottery | null } }
     'accounts.lottery': { input: { id: string; page?: number }; output: ActivityLottery }
     'accounts.lotteryDraw': { input: { id: string }; output: { message: string; lottery: ActivityLottery | null } }
     'accounts.usage': { input: { id: string; page?: number }; output: CreditUsagePage }

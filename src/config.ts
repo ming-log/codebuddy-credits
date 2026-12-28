@@ -1,4 +1,5 @@
 import { parsePlanInfo, type PlanInfo } from './packages.ts'
+import type { ActivityRedeemTierKey } from './protocol.ts'
 
 export const STATUS_BAR_ITEM_ID = 'balance'
 export const REFRESH_COMMAND_ID = 'refresh'
@@ -15,6 +16,7 @@ export interface PluginConfig {
   labelPrefix: string
   autoCheckin: boolean
   autoActivity: boolean
+  autoRedeem: boolean
   autoTravel: boolean
   autoRenew: boolean
   syncWorkBuddyDesktop: boolean
@@ -72,6 +74,17 @@ export interface TravelCache {
   updatedAt: number
 }
 
+export interface RedeemCache {
+  /** Beijing (UTC+8) date string: YYYY-MM-DD */
+  date: string
+  streakDays: number
+  availableTiers: ActivityRedeemTierKey[]
+  claimedTiers: ActivityRedeemTierKey[]
+  /** Whether streak redemption was checked after today's activity became active */
+  checkedActive: boolean
+  updatedAt: number
+}
+
 export const DEFAULT_CONFIG: PluginConfig = {
   refreshIntervalSeconds: 60,
   warningThreshold: 100,
@@ -79,6 +92,7 @@ export const DEFAULT_CONFIG: PluginConfig = {
   labelPrefix: 'CBC:',
   autoCheckin: true,
   autoActivity: true,
+  autoRedeem: true,
   autoTravel: true,
   autoRenew: true,
   syncWorkBuddyDesktop: false,
@@ -119,6 +133,9 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
   const autoActivity =
     typeof source.autoActivity === 'boolean' ? source.autoActivity : DEFAULT_CONFIG.autoActivity
 
+  const autoRedeem =
+    typeof source.autoRedeem === 'boolean' ? source.autoRedeem : DEFAULT_CONFIG.autoRedeem
+
   const autoTravel =
     typeof source.autoTravel === 'boolean' ? source.autoTravel : DEFAULT_CONFIG.autoTravel
 
@@ -142,6 +159,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined | null): Pl
     labelPrefix,
     autoCheckin,
     autoActivity,
+    autoRedeem,
     autoTravel,
     autoRenew: typeof source.autoRenew === 'boolean' ? source.autoRenew : DEFAULT_CONFIG.autoRenew,
     syncWorkBuddyDesktop,
@@ -307,6 +325,47 @@ export function parseTravelCache(raw: unknown): TravelCache | null {
     ...(doneDate ? { doneDate } : {}),
     ...(rewardCredit !== undefined ? { rewardCredit } : {}),
     ...(rewardType ? { rewardType } : {}),
+    updatedAt: candidate.updatedAt
+  }
+}
+
+const VALID_REDEEM_TIERS = new Set<ActivityRedeemTierKey>(['7d', '14d', '28d'])
+
+function parseRedeemTierList(value: unknown): ActivityRedeemTierKey[] {
+  if (!Array.isArray(value)) return []
+  const result: ActivityRedeemTierKey[] = []
+  for (const item of value) {
+    if (typeof item === 'string' && VALID_REDEEM_TIERS.has(item as ActivityRedeemTierKey)) {
+      const tier = item as ActivityRedeemTierKey
+      if (!result.includes(tier)) result.push(tier)
+    }
+  }
+  return result
+}
+
+export function parseRedeemCache(raw: unknown): RedeemCache | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const candidate = raw as Record<string, unknown>
+  if (
+    typeof candidate.date !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(candidate.date) ||
+    typeof candidate.updatedAt !== 'number' ||
+    !Number.isFinite(candidate.updatedAt)
+  ) {
+    return null
+  }
+  const streakDays =
+    typeof candidate.streakDays === 'number' && Number.isFinite(candidate.streakDays) && candidate.streakDays >= 0
+      ? Math.round(candidate.streakDays)
+      : 0
+  return {
+    date: candidate.date,
+    streakDays,
+    availableTiers: parseRedeemTierList(candidate.availableTiers),
+    claimedTiers: parseRedeemTierList(candidate.claimedTiers),
+    checkedActive: candidate.checkedActive === true,
     updatedAt: candidate.updatedAt
   }
 }

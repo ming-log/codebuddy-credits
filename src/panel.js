@@ -127,7 +127,11 @@ function calendarStateFor(account) {
       month: now.month,
       makeupPending: null,
       makeupBusy: false,
-      note: null
+      note: null,
+      redeemBusy: null,
+      redeemOverflowPending: null,
+      redeemNote: null,
+      redeemNoteError: false
     }
     calendarStates.set(account.id, state)
   }
@@ -235,7 +239,12 @@ async function loadCalendar(account, options = {}) {
   state.loading = true
   state.error = null
   state.makeupPending = null
-  if (!options.keepNote) state.note = null
+  state.redeemOverflowPending = null
+  if (!options.keepNote) {
+    state.note = null
+    state.redeemNote = null
+    state.redeemNoteError = false
+  }
   render()
   try {
     const data = await orca.plugin.request('accounts.calendar', { id: account.id }, { timeoutMs: 30000 })
@@ -560,8 +569,159 @@ function calendarBlock(account) {
   } else {
     panel.append(element('div', `补签卡 ${cards.balance}/${cards.max}：连签 7 / 14 / 28 天并兑换奖励可获得，仅可补签当前自然月断签。`, 'calendar-footer'))
   }
+  panel.append(redeemBlock(account, data))
   panel.append(lotteryBlock(account))
   return panel
+}
+
+function formatRedeemRewards(tier) {
+  const parts = []
+  if (tier.credit > 0) parts.push(`+${formatNumber(tier.credit)} 积分`)
+  if (tier.energy > 0) parts.push(`+${tier.energy} 能量`)
+  if (tier.cards > 0) parts.push(`+${tier.cards} 补登卡`)
+  if (tier.chances > 0) parts.push(`+${tier.chances} 抽奖`)
+  return parts.join(' · ') || '连登奖励'
+}
+
+function handleRedeemClick(account, tier, cards) {
+  const state = calendarStateFor(account)
+  if (state.redeemBusy) return
+  if (tier.cards > 0 && cards.balance >= cards.max) {
+    state.redeemOverflowPending = tier.tier
+    state.redeemNote = null
+    state.redeemNoteError = false
+    render()
+    return
+  }
+  void submitRedeem(account, tier.tier)
+}
+
+async function submitRedeem(account, tierKey) {
+  const state = calendarStateFor(account)
+  if (state.redeemBusy) return
+  state.redeemBusy = tierKey
+  state.redeemOverflowPending = null
+  state.redeemNote = null
+  state.redeemNoteError = false
+  render()
+  try {
+    const result = await orca.plugin.request('accounts.redeem', { id: account.id, tier: tierKey }, { timeoutMs: 30000 })
+    const current = calendarStates.get(account.id)
+    if (!current) return
+    if (result?.calendar) current.data = result.calendar
+    if (result?.lottery) {
+      const lottery = lotteryStateFor(account)
+      lottery.data = result.lottery
+      lottery.page = result.lottery.page ?? 1
+      lottery.loading = false
+      lottery.error = null
+    }
+    current.redeemNote = result?.message ?? '连登奖励兑换成功'
+    current.redeemNoteError = false
+  } catch (error) {
+    const current = calendarStates.get(account.id)
+    if (!current) return
+    current.redeemNote = error?.message ?? String(error)
+    current.redeemNoteError = true
+  } finally {
+    const current = calendarStates.get(account.id)
+    if (current) current.redeemBusy = null
+    render()
+  }
+}
+
+function redeemBlock(account, data) {
+  const state = calendarStateFor(account)
+  const block = element('div', undefined, 'calendar-redeem')
+  const redemption = data.redemption ?? {
+    tiers: [
+      { tier: '7d', name: '入门档', days: 7, credit: 0, energy: 2, cards: 1, chances: 1, status: 'locked', count: 0 },
+      { tier: '14d', name: '进阶档', days: 14, credit: 50, energy: 3, cards: 1, chances: 1, status: 'locked', count: 0 },
+      { tier: '28d', name: '巅峰档', days: 28, credit: 150, energy: 5, cards: 1, chances: 1, status: 'locked', count: 0 }
+    ],
+    monthRedeemedCount: 0,
+    remainingDays: data.streak?.days ?? 0
+  }
+  const cards = data.makeupCards ?? { balance: 0, max: 4 }
+  const streakDays = data.streak?.days ?? 0
+  const availableCount = redemption.tiers.filter(tier => tier.status === 'available').length
+
+  const head = element('div', undefined, 'redeem-head')
+  const titleWrap = element('div', undefined, 'redeem-title-wrap')
+  titleWrap.append(element('span', '连登奖励', 'redeem-title'))
+  titleWrap.append(element('span', `本月已兑 ${redemption.monthRedeemedCount ?? 0} 次`, 'badge redeem-count'))
+  if (availableCount > 0) {
+    titleWrap.append(element('span', `可兑 ${availableCount} 档`, 'badge redeem-available'))
+  }
+  head.append(titleWrap)
+  if (typeof data.autoRedeem === 'boolean') {
+    head.append(element(
+      'span',
+      data.autoRedeem ? '自动兑换已开启' : '自动兑换已关闭',
+      `redeem-auto${data.autoRedeem ? ' is-on' : ''}`
+    ))
+  }
+  block.append(head)
+
+  const list = element('div', undefined, 'redeem-list')
+  for (const tier of redemption.tiers) {
+    const row = element('div', undefined, `redeem-item is-${tier.status}`)
+    const main = element('div', undefined, 'redeem-main')
+    const tierLine = element('div', undefined, 'redeem-tier-line')
+    tierLine.append(element('span', tier.name, 'redeem-tier-name'))
+    tierLine.append(element('span', `${tier.days}天`, 'redeem-tier-days'))
+    main.append(tierLine)
+    main.append(element('div', formatRedeemRewards(tier), 'redeem-rewards'))
+    row.append(main)
+
+    if (tier.status === 'available') {
+      const btn = button(
+        state.redeemBusy === tier.tier ? '兑换中…' : '兑换',
+        () => handleRedeemClick(account, tier, cards),
+        'btn small primary'
+      )
+      btn.disabled = busy || state.loading || Boolean(state.redeemBusy)
+      row.append(btn)
+    } else if (tier.status === 'claimed') {
+      row.append(element('span', '已兑换', 'redeem-state is-claimed'))
+    } else {
+      const remaining = Math.max(1, tier.days - streakDays)
+      const locked = element('span', `差 ${remaining} 天`, 'redeem-state is-locked')
+      locked.title = `连登 ${tier.days} 天解锁奖励`
+      row.append(locked)
+    }
+    list.append(row)
+  }
+  block.append(list)
+
+  if (state.redeemOverflowPending) {
+    const confirm = element('div', undefined, 'calendar-confirm')
+    confirm.append(element(
+      'p',
+      `补登卡已达上限（${cards.balance}/${cards.max}），继续兑换不会发放本次补登卡，积分、能量与抽奖次数仍正常发放。`
+    ))
+    const actions = element('div', undefined, 'calendar-actions')
+    const yes = button(
+      state.redeemBusy ? '兑换中…' : '继续兑换',
+      () => void submitRedeem(account, state.redeemOverflowPending),
+      'btn small primary'
+    )
+    yes.disabled = Boolean(state.redeemBusy) || busy
+    const no = button('取消', () => {
+      state.redeemOverflowPending = null
+      render()
+    }, 'btn small ghost')
+    no.disabled = Boolean(state.redeemBusy)
+    actions.append(yes, no)
+    confirm.append(actions)
+    block.append(confirm)
+  }
+
+  if (state.redeemNote) {
+    block.append(element('div', state.redeemNote, `redeem-note${state.redeemNoteError ? ' is-error' : ''}`))
+  }
+  block.append(element('div', '兑换不扣减连登天数，每档每月限兑 1 次。', 'redeem-footer'))
+  return block
 }
 
 function lotteryDrawStatusLabel(draw) {
@@ -1535,6 +1695,12 @@ function accountCard(account, recommendedId) {
     travelBadge.title = account.travelLocationName ? `已到达「${account.travelLocationName}」` : '猫猫已到达，等待领取奖励'
     statuses.append(travelBadge)
   }
+  if (Array.isArray(account.redeemableTiers) && account.redeemableTiers.length > 0) {
+    const tierNames = { '7d': '7天', '14d': '14天', '28d': '28天' }
+    const redeemBadge = element('span', '连登可兑', 'badge redeem available')
+    redeemBadge.title = `可兑换连登奖励：${account.redeemableTiers.map(tier => tierNames[tier] || tier).join(' / ')}`
+    statuses.append(redeemBadge)
+  }
   if (typeof account.streakDays === 'number') {
     statuses.append(element('span', `连签 ${account.streakDays} 天`, 'badge streak'))
   }
@@ -1607,7 +1773,14 @@ function accountCard(account, recommendedId) {
     } else {
       expandedTools.add(account.id)
       const tabs = availableToolTabs(account)
-      const preferred = account.travel === 'traveling' || account.travel === 'arrived' ? 'travel' : 'calendar'
+      const hasRedeemable = Array.isArray(account.redeemableTiers) && account.redeemableTiers.length > 0
+      const preferred = account.travel === 'arrived'
+        ? 'travel'
+        : hasRedeemable
+          ? 'calendar'
+          : account.travel === 'traveling'
+            ? 'travel'
+            : 'calendar'
       const tab = tabs.some(item => item.key === preferred) ? preferred : tabs[0]?.key
       if (tab) toolTabs.set(account.id, tab)
       if (tab === 'calendar') {
@@ -1983,10 +2156,25 @@ orca.plugin.on('accounts.changed', snapshot => {
   accounts = snapshot.accounts
   if (!editingId && changed) render()
   for (const [id, tab] of [...toolTabs]) {
-    if (tab !== 'travel') continue
     const account = accounts.find(entry => entry.id === id)
+    if (!account) continue
+    if (tab === 'calendar') {
+      const state = calendarStates.get(id)
+      if (!state?.data || state.loading || state.redeemBusy) continue
+      const uiAvailable = (state.data.redemption?.tiers ?? [])
+        .filter(tier => tier.status === 'available')
+        .map(tier => tier.tier)
+        .join(',')
+      const serverAvailable = (account.redeemableTiers ?? []).join(',')
+      if (uiAvailable !== serverAvailable) {
+        void loadCalendar(account, { keepNote: true })
+        void loadLottery(account, { page: 1, keepNote: true })
+      }
+      continue
+    }
+    if (tab !== 'travel') continue
     const state = travelStates.get(id)
-    if (!account || !state?.data || state.loading) continue
+    if (!state?.data || state.loading) continue
     const status = state.data.status
     const stale = (account.travel === 'done' && status.state !== 'idle')
       || (account.travel === 'arrived' && status.state !== 'arrived')
