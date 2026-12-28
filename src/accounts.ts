@@ -115,6 +115,14 @@ export async function writeCliSession(auth: AuthInfo, destination: string): Prom
   await removeFileIfExists(`${destination}.logged-out`)
 }
 
+export async function clearCliSession(current: AuthInfo): Promise<void> {
+  if (!isCliSessionPath(current.sourcePath)) {
+    throw new Error('仅支持清除本机 CodeBuddy CLI 凭证文件')
+  }
+  await removeFileIfExists(current.sourcePath)
+  await removeFileIfExists(`${current.sourcePath}.logged-out`)
+}
+
 export async function syncWorkBuddyDesktopSession(
   auth: AuthInfo,
   options: { filePath?: string } = {}

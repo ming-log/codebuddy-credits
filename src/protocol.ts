@@ -21,6 +21,8 @@ export type AccountView = {
   refreshExpiresAt: number | null
   lastRefreshTime: number | null
   canRenew: boolean
+  canRemove?: boolean
+  canClearCli?: boolean
   travel: 'unknown' | 'idle' | 'traveling' | 'arrived' | 'done' | 'noBuddy'
   travelLocationName: string | null
   travelArriveAt: number | null

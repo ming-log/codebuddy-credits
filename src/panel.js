@@ -1426,11 +1426,16 @@ function accountEditor(account) {
   return form
 }
 
-function confirmationBlock(action) {
+function confirmationBlock(action, account) {
   const box = element('div', undefined, 'confirmation')
-  box.append(element('p', action.action === 'switch'
+  const promptText = action.action === 'switch'
     ? '请先退出正在运行的 CodeBuddy CLI 会话并关闭 WorkBuddy 桌面端，再确认切换；切换会替换 CodeBuddy CLI 凭证，若已在设置中开启 WorkBuddy 桌面端同步，也会同时更新两端。'
-    : '移除后将停止管理这个账号的签到和凭证续期。'))
+    : account?.canClearCli
+      ? account.saved
+        ? '该账号是当前 CLI 账号。移除后将删除插件中保存的记录，并清除本机 CodeBuddy CLI 凭证文件（下次使用需重新登录或切换其他账号）。'
+        : '该账号来自本机 CodeBuddy CLI 凭证。移除后将清除本机 CodeBuddy CLI 凭证文件，卡片将不再显示。'
+      : '移除后将停止管理这个账号的签到和凭证续期。'
+  box.append(element('p', promptText))
   const actions = element('div', undefined, 'confirmation-actions')
   actions.append(button(action.action === 'switch' ? '确认切换' : '确认移除',
     () => runAction(action),
@@ -1780,14 +1785,14 @@ function accountCard(account, recommendedId) {
       render()
     }, 'btn small ghost'))
   }
-  if (account.saved) {
+  if (account.canRemove ?? account.saved) {
     secondaryActions.append(button('移除', () => askConfirm('remove', account.id), 'btn small ghost danger'))
   }
   if (primaryActions.childElementCount > 0) actions.append(primaryActions)
   if (secondaryActions.childElementCount > 0) actions.append(secondaryActions)
   if (actions.childElementCount > 0) card.append(actions)
 
-  if (pending?.id === account.id) card.append(confirmationBlock(pending))
+  if (pending?.id === account.id) card.append(confirmationBlock(pending, account))
   if (editingId === account.id) card.append(accountEditor(account))
 
   const tabs = availableToolTabs(account)
@@ -1906,6 +1911,8 @@ function render() {
   for (const id of [...expandedTools]) {
     if (!knownIds.has(id)) expandedTools.delete(id)
   }
+  if (editingId && !knownIds.has(editingId)) editingId = null
+  if (pending && !knownIds.has(pending.id)) pending = null
   loginButton.disabled = busy || login !== null
   saveButton.disabled = busy
   importInput.disabled = busy

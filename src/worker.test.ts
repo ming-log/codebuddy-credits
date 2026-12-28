@@ -36,7 +36,7 @@ import { ACTIVITY_CHAT_MODEL, ACTIVITY_CHAT_PROMPT, triggerActivityChat } from '
 import { expandHome, getCandidateAuthPaths, getPrimaryCodeBuddyAuthPath, parseAuthSession, readCodeBuddyAuth, sanitizeDomain } from './auth.ts'
 import {
   ACCOUNT_IDS_KEY, ACCOUNT_META_KEY, WORKBUDDY_DESKTOP_DOMAIN, buildWorkBuddyDesktopSession,
-  getWorkBuddyDesktopAuthPath, syncWorkBuddyDesktopSession, writeCliSession
+  clearCliSession, getWorkBuddyDesktopAuthPath, syncWorkBuddyDesktopSession, writeCliSession
 } from './accounts.ts'
 import type { AuthInfo } from './auth.ts'
 import { parseCreditPackageResponse, parsePlanInfo, resolvePlanInfo, summarizeCreditPackages, type CreditPackage } from './packages.ts'
@@ -214,6 +214,7 @@ const SAMPLE_TRAVEL_LOCATIONS: TravelLocation[] = [
 beforeEach(() => {
   workerModule.setRuntimeDepsForTest({
     installCliSession: async () => {},
+    clearCliSession: async () => {},
     syncWorkBuddy: async () => {},
     fetchActivityStatus: async () => ACTIVE_ACTIVITY_STATUS,
     fetchActivityStreak: async () => SAMPLE_ACTIVITY_STREAK,
@@ -489,6 +490,156 @@ describe('multi-account management and renewal', () => {
     assert.equal(snapshot.accounts.find(account => account.id === bob.accountId)?.balance, '2000')
     assert.deepEqual(checked, [bob.accountId])
     await worker.deactivate()
+  })
+
+  test('removes a current CLI account with invalid refresh token and allows switching afterwards', async () => {
+    let liveCli: AuthInfo | null = sampleAccount('expired-cli', MOCK_NOW_MS, MOCK_NOW_MS - 86400000)
+    const healthy = sampleAccount('healthy-bob', MOCK_NOW_MS)
+    const expiredId = liveCli.accountId!
+    const healthyId = healthy.accountId!
+    const cleared: string[] = []
+    const installed: string[] = []
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [expiredId, healthyId] },
+      secrets: {
+        [`account:${expiredId}`]: JSON.stringify(liveCli.session),
+        [`account:${healthyId}`]: JSON.stringify(healthy.session)
+      },
+      settings: { autoCheckin: false, autoActivity: false, autoTravel: false, autoRenew: true }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => {
+        if (!liveCli) throw new Error('未找到 CodeBuddy 凭证文件')
+        return liveCli
+      },
+      clearCliSession: async current => {
+        cleared.push(current.sourcePath)
+        liveCli = null
+      },
+      installCliSession: async (auth, destination) => {
+        installed.push(auth.accountId!)
+        liveCli = { ...auth, sourcePath: destination }
+      },
+      renewAuth: async auth => {
+        if (auth.accountId === expiredId) throw new Error('刷新凭证已失效，请重新登录并保存账号')
+        return auth
+      },
+      fetchBalance: async () => ({ credits: 500, formatted: '500' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const before = await worker.request('accounts.list', {})
+    const expiredView = before.accounts.find(account => account.id === expiredId)
+    assert.equal(expiredView?.current, true)
+    assert.equal(expiredView?.canRemove, true)
+    assert.equal(expiredView?.canClearCli, true)
+    assert.equal(expiredView?.error, '刷新凭证已失效，请重新登录并保存账号')
+
+    const afterRemove = await worker.request('accounts.action', { action: 'remove', id: expiredId })
+    assert.equal(cleared.length, 1)
+    assert.equal(afterRemove.accounts.some(account => account.id === expiredId), false)
+    assert.equal(afterRemove.message, '已移除账号并清除本机 CLI 凭证')
+
+    const afterSwitch = await worker.request('accounts.action', { action: 'switch', id: healthyId })
+    assert.deepEqual(installed, [healthyId])
+    assert.equal(afterSwitch.accounts.find(account => account.id === healthyId)?.current, true)
+    await worker.deactivate()
+  })
+
+  test('allows removing an unsaved current CLI account and clears its CLI credential file', async () => {
+    let liveCli: AuthInfo | null = sampleAccount('unsaved-cli', MOCK_NOW_MS)
+    const unsavedId = liveCli.accountId!
+    let clearedCount = 0
+    const host = mockHost({
+      settings: { autoCheckin: false, autoActivity: false, autoTravel: false, autoRenew: false }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => {
+        if (!liveCli) throw new Error('未找到 CodeBuddy 凭证文件')
+        return liveCli
+      },
+      clearCliSession: async () => {
+        clearedCount++
+        liveCli = null
+      },
+      fetchBalance: async () => ({ credits: 100, formatted: '100' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const before = await worker.request('accounts.list', {})
+    assert.equal(before.accounts.length, 1)
+    assert.equal(before.accounts[0].saved, false)
+    assert.equal(before.accounts[0].current, true)
+    assert.equal(before.accounts[0].canRemove, true)
+    assert.equal(before.accounts[0].canClearCli, true)
+
+    const after = await worker.request('accounts.action', { action: 'remove', id: unsavedId })
+    assert.equal(clearedCount, 1)
+    assert.equal(after.accounts.length, 0)
+    assert.equal(after.message, '已清除本机 CLI 凭证')
+    await worker.deactivate()
+  })
+
+  test('clears stale renewError when removing a saved account backed by a non-CLI auth file', async () => {
+    const customAuth = parseAuthSession(
+      sampleAccount('custom-user', MOCK_NOW_MS, MOCK_NOW_MS - 86400000).session,
+      '/custom/path/workbuddy-desktop.info'
+    )
+    const id = customAuth.accountId!
+    let clearedCount = 0
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [id] },
+      secrets: { [`account:${id}`]: JSON.stringify(customAuth.session) },
+      settings: { autoCheckin: false, autoActivity: false, autoTravel: false, autoRenew: true }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => customAuth,
+      clearCliSession: async () => { clearedCount++ },
+      renewAuth: async () => { throw new Error('刷新凭证已失效，请重新登录并保存账号') },
+      fetchBalance: async () => ({ credits: 100, formatted: '100' }),
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const before = await worker.request('accounts.list', {})
+    assert.equal(before.accounts[0].error, '刷新凭证已失效，请重新登录并保存账号')
+    assert.equal(before.accounts[0].canRemove, true)
+    assert.equal(before.accounts[0].canClearCli, false)
+
+    const after = await worker.request('accounts.action', { action: 'remove', id })
+    assert.equal(clearedCount, 0)
+    assert.equal(after.accounts[0].saved, false)
+    assert.equal(after.accounts[0].error, null)
+    await worker.deactivate()
+  })
+
+  test('clearCliSession removes CLI credential and logged-out marker while refusing non-CLI paths', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'codebuddy-clear-cli-'))
+    try {
+      const cliDir = path.join(dir, 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+      await mkdir(cliDir, { recursive: true })
+      const cliFile = path.join(cliDir, 'Tencent-Cloud.coding-copilot.info')
+      const auth = parseAuthSession(sampleAccount('clear-user', MOCK_NOW_MS).session, cliFile)
+      await writeCliSession(auth, cliFile)
+      await writeFile(`${cliFile}.logged-out`, '1')
+
+      await clearCliSession(auth)
+      await assert.rejects(() => readFile(cliFile, 'utf8'))
+      await assert.rejects(() => readFile(`${cliFile}.logged-out`, 'utf8'))
+
+      const nonCliAuth = parseAuthSession(auth.session, path.join(dir, 'workbuddy-desktop.info'))
+      await assert.rejects(() => clearCliSession(nonCliAuth), /仅支持清除本机 CodeBuddy CLI 凭证文件/)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   test('returns a saved account invite link through the panel bridge', async () => {

@@ -13,7 +13,7 @@ import {
 import { triggerActivityChat } from './activity.ts'
 import { getPrimaryCodeBuddyAuthPath, parseAuthSession, readCodeBuddyAuth, type AuthInfo, type ReadAuthOptions } from './auth.ts'
 import {
-  AccountVault, accountKey, assertNotLoggedOut, CURRENT_ACCOUNT_KEY, isCliSessionPath, previousBackupPaths,
+  AccountVault, accountKey, assertNotLoggedOut, clearCliSession, CURRENT_ACCOUNT_KEY, isCliSessionPath, previousBackupPaths,
   replaceCurrentSession, syncWorkBuddyDesktopSession, writeCliSession, type AccountMeta
 } from './accounts.ts'
 import { openAccountsPanel } from './open-panel.ts'
@@ -70,6 +70,7 @@ export interface RuntimeDeps {
   waitLogin: (state: string, options?: CodeBuddyLoginWaitOptions) => Promise<CodeBuddyLoginWaitResult>
   replaceCurrentSession: (current: AuthInfo, next: AuthInfo) => Promise<void>
   installCliSession: (auth: AuthInfo, destination: string) => Promise<void>
+  clearCliSession: (current: AuthInfo) => Promise<void>
   syncWorkBuddy: (auth: AuthInfo) => Promise<void>
   previousBackupPaths: () => Promise<string[]>
   openPanel: (signal: AbortSignal) => Promise<void>
@@ -107,6 +108,7 @@ const DEFAULT_RUNTIME_DEPS: RuntimeDeps = {
   waitLogin: waitForCodeBuddyLogin,
   replaceCurrentSession,
   installCliSession: writeCliSession,
+  clearCliSession,
   syncWorkBuddy: syncWorkBuddyDesktopSession,
   previousBackupPaths,
   openPanel: openAccountsPanel,
@@ -301,13 +303,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const packages = summarizeCreditPackages(state.packages, deps.now())
           const meta = metas[id]
           const travel = travelPhaseOf(state.travel, today)
+          const isCurrent = live !== null && id === currentId
+          const canClearCli = isCurrent && isCliSessionPath(live.sourcePath)
+          const canRemove = state.saved || canClearCli
           return {
             id,
             name: state.auth?.accountName ?? state.balance?.accountName ?? (id === CURRENT_ACCOUNT_KEY ? '当前账号' : id.split(':')[1].slice(0, 8)),
             alias: meta?.alias ?? null,
             group: meta?.group ?? null,
             note: meta?.note ?? null,
-            current: live !== null && id === currentId,
+            current: isCurrent,
             saved: state.saved,
             balance: state.balance?.formatted ?? null,
             credits: state.balance?.credits ?? null,
@@ -328,6 +333,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             refreshExpiresAt: state.auth?.refreshExpiresAt ?? null,
             lastRefreshTime: state.auth?.lastRefreshTime ?? null,
             canRenew: state.saved && state.auth !== null && canRenewAuth(state.auth),
+            canRemove,
+            canClearCli,
             travel,
             travelLocationName: state.travel?.locationName ?? null,
             travelArriveAt: state.travel?.arriveAt ?? null,
@@ -468,6 +475,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     for (const [id, state] of states) {
       state.saved = ids.includes(id)
+      if (!state.saved) {
+        state.renewError = null
+        state.nextRenewAttempt = 0
+        state.pendingRenewal = undefined
+      }
       if (!state.saved && id !== currentId) states.delete(id)
     }
   }
@@ -1017,23 +1029,60 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const state = states.get(id)
       if (!state || (!state.saved && id !== currentId)) throw new Error('账号不存在')
       switch (input.action) {
-        case 'remove':
-          if (!state.saved) throw new Error('账号尚未保存')
-          await vault.remove(id)
+        case 'remove': {
+          const isCurrent = live !== null && id === currentId
+          const canClearCli = isCurrent && isCliSessionPath(live.sourcePath)
+          if (!state.saved && !canClearCli) {
+            throw new Error('该账号来自自定义或桌面端凭证文件，请手动删除或修改对应凭证文件')
+          }
+          const wasSaved = state.saved
+          if (wasSaved) {
+            await vault.remove(id)
+          } else if (metas[id]) {
+            await vault.setMeta(id, {})
+          }
           delete metas[id]
-          message = '已移除保存的账号'
+          if (canClearCli) {
+            await deps.clearCliSession(live!)
+            live = null
+            currentId = CURRENT_ACCOUNT_KEY
+            states.delete(id)
+            message = wasSaved ? '已移除账号并清除本机 CLI 凭证' : '已清除本机 CLI 凭证'
+          } else if (isCurrent) {
+            state.saved = false
+            state.renewError = null
+            state.nextRenewAttempt = 0
+            state.pendingRenewal = undefined
+            message = '已移除保存的账号（当前仍从本地非 CLI 凭证文件读取）'
+          } else {
+            states.delete(id)
+            message = '已移除保存的账号'
+          }
           break
+        }
         case 'switch':
-          if (!live || !state.saved || !state.auth) throw new Error('请先登录 CLI，并选择已保存的账号')
-          if (!isCliSessionPath(live.sourcePath)) throw new Error('请将凭证路径设为 CodeBuddy CLI 的登录文件后再切换')
-          if (id !== currentId) {
-            await vault.save(live)
+          if (!state.saved || !state.auth) throw new Error('请先选择已保存的账号')
+          if (live && !isCliSessionPath(live.sourcePath)) {
+            throw new Error('请将凭证路径设为 CodeBuddy CLI 的登录文件后再切换')
+          }
+          if (!live || id !== currentId) {
+            if (live) await vault.save(live)
             const expired = state.auth.expiresAt !== null && state.auth.expiresAt <= deps.now()
             if (expired || (config.autoRenew && shouldRenewAuth(state.auth, deps.now()))) {
               await refreshCredentials(id, state, true)
               if (state.renewError) throw new Error(state.renewError)
             }
-            await deps.replaceCurrentSession(live, state.auth!)
+            if (live) {
+              await deps.replaceCurrentSession(live, state.auth!)
+            } else {
+              const destination = config.authFilePath.trim()
+                ? getPrimaryCodeBuddyAuthPath({ customPath: config.authFilePath })
+                : getPrimaryCodeBuddyAuthPath()
+              if (!isCliSessionPath(destination)) {
+                throw new Error('请将凭证路径设为 CodeBuddy CLI 的登录文件后再切换')
+              }
+              await deps.installCliSession(state.auth!, destination)
+            }
           }
           await syncWorkBuddy(state.auth!)
           message = config.syncWorkBuddyDesktop ? '已切换账号并同步 WorkBuddy 桌面端' : '已切换账号'
