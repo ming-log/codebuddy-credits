@@ -28,7 +28,7 @@ import {
   buildTooltip, CHECKIN_COMMAND_ID,
   DEFAULT_CONFIG, formatCredit, formatStatusText, getBeijingDateString, parseBalanceCache,
   parseActivityCache, parseCheckinCache, parseConfig, parseRedeemCache, parseTravelCache, REFRESH_COMMAND_ID, resolveTone,
-  STATUS_BAR_ITEM_ID, STORAGE_CACHE_KEY, STORAGE_CHECKIN_KEY,
+  STATUS_BAR_ITEM_ID, STORAGE_CACHE_KEY, STORAGE_CHECKIN_KEY, truncateTooltip,
   type ActivityCache, type BalanceCache, type CheckinCache, type PluginConfig, type RedeemCache, type TravelCache
 } from './config.ts'
 
@@ -311,6 +311,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             saved: state.saved,
             balance: state.balance?.formatted ?? null,
             credits: state.balance?.credits ?? null,
+            balanceTone: state.balance
+              ? (resolveTone(state.balance.credits, config) === 'danger'
+                  ? 'danger'
+                  : resolveTone(state.balance.credits, config) === 'warning'
+                    ? 'warning'
+                    : 'neutral')
+              : 'neutral',
             plan: state.balance?.plan ?? resolvePlanInfo(undefined, undefined, state.packages),
             packages: packages.packages,
             earliestExpiresAt: packages.earliestExpiresAt,
@@ -340,7 +347,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const balanceText = current.balance?.formatted ?? '--'
     const accountName = metas[currentId]?.alias ?? current.auth?.accountName ?? current.balance?.accountName
     const tooltip = buildTooltip({
-      cache: current.balance, checkin: current.checkin, activity: current.activity, todayDate: today,
+      cache: current.balance, checkin: current.checkin, activity: current.activity,
+      travel: current.travel,
+      redeemableTiers: current.redeem?.date === today ? [...current.redeem.availableTiers] : [],
+      todayDate: today,
       lastError: liveError ?? current.balanceError ?? current.renewError ?? current.packagesError,
       lastCheckinError: current.checkinError, lastActivityError: current.activityError, refreshing: busy, config
     })
@@ -349,7 +359,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         id: STATUS_BAR_ITEM_ID,
         text: formatStatusText(config.labelPrefix, busy ? `${balanceText}...` : balanceText, accountName),
         tone: current.balance ? resolveTone(current.balance.credits, config) : 'neutral',
-        tooltip: tooltip.slice(0, 256),
+        tooltip: truncateTooltip(tooltip, 256),
         visible: true
       })
     } catch (error) {

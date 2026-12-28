@@ -426,6 +426,8 @@ export interface TooltipOptions {
   cache: BalanceCache | null
   checkin?: CheckinCache | null
   activity?: ActivityCache | null
+  travel?: TravelCache | null
+  redeemableTiers?: ActivityRedeemTierKey[]
   todayDate?: string
   lastError: string | null
   lastCheckinError?: string | null
@@ -434,8 +436,17 @@ export interface TooltipOptions {
   config: PluginConfig
 }
 
+export function truncateTooltip(text: string, maxLength = 256): string {
+  if (text.length <= maxLength) return text
+  if (maxLength <= 1) return text.slice(0, maxLength)
+  return `${text.slice(0, maxLength - 1).trimEnd()}…`
+}
+
 export function buildTooltip(options: TooltipOptions): string {
-  const { cache, checkin, activity, todayDate, lastError, lastCheckinError, lastActivityError, refreshing, config } = options
+  const {
+    cache, checkin, activity, travel, redeemableTiers, todayDate,
+    lastError, lastCheckinError, lastActivityError, refreshing, config
+  } = options
   const lines: string[] = []
 
   if (cache) {
@@ -480,6 +491,20 @@ export function buildTooltip(options: TooltipOptions): string {
     } else {
       lines.push('今日活跃: 未点亮')
     }
+  }
+
+  if (travel && (!todayDate || travel.date === todayDate)) {
+    const place = travel.locationName ? `（${travel.locationName}）` : ''
+    if (travel.state === 'arrived') {
+      lines.push(`猫猫旅行: 已到达${place}，待领取奖励`)
+    } else if (travel.state === 'traveling') {
+      lines.push(`猫猫旅行: 正在旅行中${place}`)
+    }
+  }
+
+  if (redeemableTiers && redeemableTiers.length > 0) {
+    const tierNames: Record<ActivityRedeemTierKey, string> = { '7d': '7天', '14d': '14天', '28d': '28天' }
+    lines.push(`连登奖励: 可兑换 ${redeemableTiers.map(tier => tierNames[tier] ?? tier).join(' / ')}`)
   }
 
   if (lastError) {

@@ -1,8 +1,12 @@
 const status = document.querySelector('#status')
+const statusText = document.querySelector('#status-text')
+const statusClose = document.querySelector('#status-close')
 const accountList = document.querySelector('#accounts')
 const listHeader = document.querySelector('#list-header')
+const listSummary = document.querySelector('#list-summary')
 const accountCount = document.querySelector('#account-count')
 const accountTotal = document.querySelector('#account-total')
+const importLabel = document.querySelector('#import-label')
 const importInput = document.querySelector('#import-files')
 const loginButton = document.querySelector('#login-account')
 const loginPanel = document.querySelector('#login-panel')
@@ -15,12 +19,15 @@ const exportButton = document.querySelector('#export-all')
 const refreshButton = document.querySelector('#refresh')
 const sortSelect = document.querySelector('#sort-by')
 const groupSelect = document.querySelector('#filter-group')
+const searchField = document.querySelector('#search-field')
+const searchInput = document.querySelector('#search-query')
 const groupOptions = document.querySelector('#group-options')
 
 const SORT_KEY = 'codebuddy-credits.sort'
 const GROUP_KEY = 'codebuddy-credits.group'
 const SORT_MODES = ['expiry', 'current', 'balance', 'streak', 'group']
 const LOGIN_TIMEOUT_MS = 300000
+const STATUS_AUTO_HIDE_MS = 4500
 const ACTION_STATUS = {
   refresh: '正在刷新账号与套餐明细…',
   save: '正在保存当前账号…',
@@ -32,10 +39,13 @@ const ACTION_STATUS = {
 }
 let accounts = []
 let busy = false
+let activeAction = null
 let pending = null
 let editingId = null
 let login = null
 let loginAttempt = 0
+let statusTimer = null
+let searchQuery = ''
 const packagePanelStates = new Map()
 const toolTabs = new Map()
 const inviteStates = new Map()
@@ -68,11 +78,24 @@ function savePreference(key, value) {
   }
 }
 
-function setStatus(message) {
+function setStatus(message, { persist = false } = {}) {
+  if (statusTimer) {
+    clearTimeout(statusTimer)
+    statusTimer = null
+  }
   const text = message ?? ''
-  status.textContent = text
+  statusText.textContent = text
   status.hidden = !text
-  status.classList.toggle('is-error', /失败|错误|无效|不存在/.test(text))
+  const isError = /失败|错误|无效|不存在/.test(text)
+  const isProgress = /^正在|…$/.test(text)
+  status.classList.toggle('is-error', isError)
+  if (text && !persist && !isError && !isProgress) {
+    statusTimer = setTimeout(() => {
+      statusTimer = null
+      status.hidden = true
+      statusText.textContent = ''
+    }, STATUS_AUTO_HIDE_MS)
+  }
 }
 
 function element(tag, text, className) {
@@ -428,24 +451,17 @@ function calendarBlock(account) {
   const state = calendarStateFor(account)
   const panel = element('div', undefined, 'calendar-panel')
 
-  const head = element('div', undefined, 'calendar-head')
-  head.append(element('span', '活跃日历', 'calendar-title'))
-  const headActions = element('div', undefined, 'calendar-actions')
-  const refresh = button('刷新', () => refreshCalendarTab(account), 'btn small ghost')
-  refresh.disabled = state.loading || busy
-  headActions.append(refresh)
-  head.append(headActions)
-  panel.append(head)
-
   if (state.loading && !state.data) {
     panel.append(element('div', '正在加载活跃日历…', 'calendar-loading'))
     return panel
   }
   if (state.error && !state.data) {
-    panel.append(element('div', state.error, 'calendar-note is-error'))
+    const row = element('div', undefined, 'panel-error-row')
+    row.append(element('div', state.error, 'calendar-note is-error'))
     const retry = button('重试', () => void loadCalendar(account), 'btn small')
     retry.disabled = state.loading || busy
-    panel.append(retry)
+    row.append(retry)
+    panel.append(row)
     return panel
   }
   const data = state.data
@@ -901,24 +917,18 @@ async function runTravelAction(account, extra, statusText) {
 function travelBlock(account) {
   const state = travelStateFor(account)
   const panel = element('div', undefined, 'travel-panel')
-  const head = element('div', undefined, 'travel-head')
-  head.append(element('span', '猫猫去旅行', 'travel-title'))
-  const headActions = element('div', undefined, 'travel-actions')
-  const refresh = button('刷新', () => void loadTravel(account), 'btn small ghost')
-  refresh.disabled = state.loading || state.busy || busy
-  headActions.append(refresh)
-  head.append(headActions)
-  panel.append(head)
 
   if (state.loading && !state.data) {
     panel.append(element('div', '正在查看猫猫旅行状态…', 'travel-loading'))
     return panel
   }
   if (state.error && !state.data) {
-    panel.append(element('div', `读取旅行状态失败：${state.error}`, 'travel-note is-error'))
+    const row = element('div', undefined, 'panel-error-row')
+    row.append(element('div', `读取旅行状态失败：${state.error}`, 'travel-note is-error'))
     const retry = button('重试', () => void loadTravel(account), 'btn small')
     retry.disabled = state.loading || state.busy || busy
-    panel.append(retry)
+    row.append(retry)
+    panel.append(row)
     return panel
   }
   const data = state.data
@@ -1058,12 +1068,14 @@ function formatNumber(value) {
 
 function formatDate(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return '未知'
-  return new Date(ms).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+  const date = new Date(ms)
+  return `${date.getFullYear()}-${padTwo(date.getMonth() + 1)}-${padTwo(date.getDate())}`
 }
 
 function formatDateTime(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return '未知'
-  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+  const date = new Date(ms)
+  return `${date.getFullYear()}-${padTwo(date.getMonth() + 1)}-${padTwo(date.getDate())} ${padTwo(date.getHours())}:${padTwo(date.getMinutes())}:${padTwo(date.getSeconds())}`
 }
 
 function daysLeft(ms) {
@@ -1249,6 +1261,7 @@ function packageDetails(account) {
     const current = packagePanelStateFor(account)
     const next = current.view === view ? null : view
     current.view = next
+    if (next !== null) expandedTools.delete(account.id)
     if (next === 'usage' && !current.usage && !current.usageLoading) {
       void loadUsage(account, 1)
       return
@@ -1256,13 +1269,16 @@ function packageDetails(account) {
     render()
   }
   const makeTab = (label, view, count) => {
-    const tab = element('button', undefined, `package-tab${state.view === view ? ' is-active' : ''}`)
+    const active = state.view === view
+    const tab = element('button', undefined, `package-tab${active ? ' is-active' : ''}`)
     tab.type = 'button'
     tab.disabled = busy
     tab.setAttribute('role', 'tab')
-    tab.setAttribute('aria-selected', state.view === view ? 'true' : 'false')
+    tab.setAttribute('aria-selected', active ? 'true' : 'false')
+    tab.setAttribute('aria-expanded', active ? 'true' : 'false')
     tab.append(document.createTextNode(label))
     if (typeof count === 'number') tab.append(element('span', String(count), 'count'))
+    tab.append(element('span', '▾', 'tab-chevron'))
     tab.addEventListener('click', () => toggleView(view))
     return tab
   }
@@ -1476,8 +1492,10 @@ function inviteBlock(account) {
     return box
   }
   if (state.status === 'error') {
-    box.append(element('div', `获取邀请链接失败：${state.error}`, 'error'))
-    box.append(button('重试', () => void loadInvite(account)))
+    const row = element('div', undefined, 'panel-error-row')
+    row.append(element('div', `获取邀请链接失败：${state.error}`, 'error'))
+    row.append(button('重试', () => void loadInvite(account)))
+    box.append(row)
     return box
   }
   const url = state.data.inviteUrl
@@ -1485,9 +1503,6 @@ function inviteBlock(account) {
   header.append(element('span', '邀请链接', 'invite-title'))
   const headerMeta = element('div', undefined, 'invite-head-meta')
   headerMeta.append(element('span', state.data.expiresAt ? `有效期至 ${state.data.expiresAt}` : '长期有效', 'invite-expiry'))
-  const refresh = button('刷新', () => void loadInvite(account), 'btn small ghost')
-  refresh.disabled = busy
-  headerMeta.append(refresh)
   header.append(headerMeta)
   box.append(header)
   const row = element('div', undefined, 'invite-row')
@@ -1570,9 +1585,6 @@ function inviteRecordsBlock(account) {
   const panel = element('div', undefined, 'invite-records-panel')
   const head = element('div', undefined, 'invite-records-head')
   head.append(element('span', '邀请记录', 'invite-records-title'))
-  const refresh = button('刷新', () => void loadInviteRecords(account), 'btn small ghost')
-  refresh.disabled = state.loading || busy
-  head.append(refresh)
   panel.append(head)
 
   if (state.loading && !state.data) {
@@ -1580,10 +1592,12 @@ function inviteRecordsBlock(account) {
     return panel
   }
   if (state.error && !state.data) {
-    panel.append(element('div', `获取邀请记录失败：${state.error}`, 'invite-records-note is-error'))
+    const row = element('div', undefined, 'panel-error-row')
+    row.append(element('div', `获取邀请记录失败：${state.error}`, 'invite-records-note is-error'))
     const retry = button('重试', () => void loadInviteRecords(account), 'btn small')
     retry.disabled = state.loading || busy
-    panel.append(retry)
+    row.append(retry)
+    panel.append(row)
     return panel
   }
   const data = state.data
@@ -1680,7 +1694,18 @@ function accountCard(account, recommendedId) {
 
   const metrics = element('div', undefined, 'metrics')
   const balanceWrap = element('div', undefined, 'balance-wrap')
-  balanceWrap.append(element('span', account.balance ?? '—', 'balance'))
+  const balanceDisplay = typeof account.credits === 'number' && Number.isFinite(account.credits)
+    ? formatNumber(account.credits)
+    : (account.balance ?? '—')
+  const balanceToneClass = account.balanceTone === 'danger'
+    ? ' is-danger'
+    : account.balanceTone === 'warning'
+      ? ' is-warning'
+      : ''
+  const balanceEl = element('span', balanceDisplay, `balance${balanceToneClass}`)
+  if (account.balanceTone === 'danger') balanceEl.title = '积分低于危险告警阈值'
+  else if (account.balanceTone === 'warning') balanceEl.title = '积分低于警告阈值'
+  balanceWrap.append(balanceEl)
   balanceWrap.append(element('span', '积分', 'balance-unit'))
   metrics.append(balanceWrap)
   const statuses = element('div', undefined, 'statuses')
@@ -1712,8 +1737,19 @@ function accountCard(account, recommendedId) {
   if (packages) card.append(packages)
 
   const accessDate = account.expiresAt ? formatDate(account.expiresAt) : '未知'
+  const accessDays = daysLeft(account.expiresAt)
+  const accessSuffix = accessDays !== null && accessDays <= 0
+    ? '（已过期）'
+    : accessDays !== null && accessDays <= 3
+      ? `（剩 ${accessDays} 天）`
+      : ''
   const refreshDate = account.saved && account.refreshExpiresAt ? ` · 续期至 ${formatDate(account.refreshExpiresAt)}` : ''
-  const credential = element('div', `凭证到期 ${accessDate}${refreshDate}`, 'credential-line')
+  const credentialTone = accessDays !== null && accessDays <= 0
+    ? ' is-expired'
+    : accessDays !== null && accessDays <= 3
+      ? ' is-soon'
+      : ''
+  const credential = element('div', `凭证到期 ${accessDate}${accessSuffix}${refreshDate}`, `credential-line${credentialTone}`)
   credential.title = [
     account.expiresAt ? `访问凭证：${formatDateTime(account.expiresAt)}` : '访问凭证有效期未知',
     account.saved && account.refreshExpiresAt ? `续期凭证：${formatDateTime(account.refreshExpiresAt)}` : ''
@@ -1721,19 +1757,20 @@ function accountCard(account, recommendedId) {
   card.append(credential)
   if (account.error) card.append(element('div', account.error, 'error'))
 
+  const isRunning = kind => activeAction?.id === account.id && activeAction?.action === kind
   const actions = element('div', undefined, 'account-actions')
   const primaryActions = element('div', undefined, 'action-group')
   if (account.checkin !== 'checked' && account.checkin !== 'inactive') {
-    primaryActions.append(button('签到', () => runAction({ action: 'checkin', id: account.id })))
+    primaryActions.append(button(isRunning('checkin') ? '签到中…' : '签到', () => runAction({ action: 'checkin', id: account.id })))
   }
   if (account.activity !== 'active') {
-    primaryActions.append(button('刷活跃', () => runAction({ action: 'activity', id: account.id })))
+    primaryActions.append(button(isRunning('activity') ? '刷活跃中…' : '刷活跃', () => runAction({ action: 'activity', id: account.id })))
   }
   if (account.canRenew) {
-    primaryActions.append(button('续期', () => runAction({ action: 'renew', id: account.id })))
+    primaryActions.append(button(isRunning('renew') ? '续期中…' : '续期', () => runAction({ action: 'renew', id: account.id })))
   }
   if (account.saved && !account.current) {
-    primaryActions.append(button('切换', () => askConfirm('switch', account.id), 'btn small primary'))
+    primaryActions.append(button(isRunning('switch') ? '切换中…' : '切换', () => askConfirm('switch', account.id), 'btn small primary'))
   }
   const secondaryActions = element('div', undefined, 'action-group')
   if (/^www\.codebuddy\.cn:.+/.test(account.id)) {
@@ -1750,51 +1787,56 @@ function accountCard(account, recommendedId) {
   if (secondaryActions.childElementCount > 0) actions.append(secondaryActions)
   if (actions.childElementCount > 0) card.append(actions)
 
+  if (pending?.id === account.id) card.append(confirmationBlock(pending))
   if (editingId === account.id) card.append(accountEditor(account))
 
+  const tabs = availableToolTabs(account)
   const toolsExpanded = expandedTools.has(account.id)
   const toolsToggle = element('button', undefined, 'tools-toggle')
   toolsToggle.type = 'button'
   toolsToggle.setAttribute('aria-expanded', toolsExpanded ? 'true' : 'false')
   toolsToggle.append(
     element('span', '扩展功能', 'tools-toggle-label'),
-    element('span', '活跃日历 · 猫猫旅行 · 邀请', 'tools-toggle-hint'),
+    element('span', tabs.map(tab => tab.label).join(' · '), 'tools-toggle-hint'),
     element('span', '▾', 'chevron')
   )
   toolsToggle.addEventListener('click', () => {
     if (expandedTools.has(account.id)) {
       expandedTools.delete(account.id)
-      toolTabs.delete(account.id)
-      calendarStates.delete(account.id)
-      lotteryStates.delete(account.id)
-      travelStates.delete(account.id)
-      inviteStates.delete(account.id)
-      inviteRecordStates.delete(account.id)
     } else {
       expandedTools.add(account.id)
-      const tabs = availableToolTabs(account)
+      const pkgState = packagePanelStates.get(account.id)
+      if (pkgState) pkgState.view = null
       const hasRedeemable = Array.isArray(account.redeemableTiers) && account.redeemableTiers.length > 0
+      const stored = toolTabs.get(account.id)
       const preferred = account.travel === 'arrived'
         ? 'travel'
         : hasRedeemable
           ? 'calendar'
-          : account.travel === 'traveling'
-            ? 'travel'
-            : 'calendar'
+          : stored && tabs.some(item => item.key === stored)
+            ? stored
+            : account.travel === 'traveling'
+              ? 'travel'
+              : 'calendar'
       const tab = tabs.some(item => item.key === preferred) ? preferred : tabs[0]?.key
       if (tab) toolTabs.set(account.id, tab)
       if (tab === 'calendar') {
-        void loadCalendar(account, { resetMonth: true })
-        void loadLottery(account, { page: 1 })
+        if (!calendarStates.get(account.id)?.data) void loadCalendar(account, { resetMonth: true })
+        const lottery = lotteryStates.get(account.id)
+        if (!lottery?.data && !lottery?.loading) void loadLottery(account, { page: 1 })
+      } else if (tab === 'travel') {
+        if (!travelStates.get(account.id)?.data) void loadTravel(account)
+      } else if (tab === 'invite') {
+        if (!inviteStates.get(account.id)) void loadInvite(account)
+        const records = inviteRecordStates.get(account.id)
+        if (!records || (!records.data && !records.loading && !records.error)) void loadInviteRecords(account)
       }
-      else if (tab === 'travel') void loadTravel(account)
     }
     render()
   })
   card.append(toolsToggle)
 
   if (toolsExpanded) {
-    const tabs = availableToolTabs(account)
     const activeTab = activeToolTab(account)
     if (activeTab) toolTabs.set(account.id, activeTab)
     const tools = element('div', undefined, 'tools-panel')
@@ -1810,9 +1852,26 @@ function accountCard(account, recommendedId) {
       tabList.append(tabButton)
     }
     bar.append(tabList)
+    if (activeTab) {
+      const tabLoading = activeTab === 'calendar'
+        ? Boolean(calendarStates.get(account.id)?.loading || lotteryStates.get(account.id)?.loading)
+        : activeTab === 'travel'
+          ? Boolean(travelStates.get(account.id)?.loading || travelStates.get(account.id)?.busy)
+          : Boolean(inviteStates.get(account.id)?.status === 'loading' || inviteRecordStates.get(account.id)?.loading)
+      const refreshTabBtn = button(tabLoading ? '刷新中…' : '刷新', () => {
+        if (activeTab === 'calendar') refreshCalendarTab(account)
+        else if (activeTab === 'travel') void loadTravel(account)
+        else if (activeTab === 'invite') {
+          void loadInvite(account)
+          void loadInviteRecords(account)
+        }
+      }, 'btn small ghost tools-refresh')
+      refreshTabBtn.disabled = busy || tabLoading
+      bar.append(refreshTabBtn)
+    }
     tools.append(bar)
 
-    const content = element('div', undefined, 'tools-content')
+    const content = element('div', undefined, `tools-content${activeTab === 'invite' ? ' is-frameless' : ''}`)
     content.setAttribute('role', 'tabpanel')
     if (activeTab === 'calendar') content.append(calendarBlock(account))
     else if (activeTab === 'travel') content.append(travelBlock(account))
@@ -1822,7 +1881,6 @@ function accountCard(account, recommendedId) {
     card.append(tools)
   }
 
-  if (pending?.id === account.id) card.append(confirmationBlock(pending))
   return card
 }
 
@@ -1850,18 +1908,25 @@ function render() {
   }
   loginButton.disabled = busy || login !== null
   saveButton.disabled = busy
+  importInput.disabled = busy
+  importLabel.classList.toggle('is-disabled', busy)
   exportButton.disabled = busy || accounts.filter(account => account.saved).length === 0
   refreshButton.disabled = busy
   refreshButton.classList.toggle('is-spinning', busy)
   sortSelect.disabled = busy
   groupSelect.disabled = busy
+  searchField.hidden = accounts.length < 3 && !searchQuery
+  searchInput.disabled = busy
   sortSelect.value = sortMode
   renderGroupControls()
 
+  const keyword = searchQuery.trim().toLowerCase()
   const filtered = accounts.filter(account => {
-    if (groupFilter === 'all') return true
-    if (groupFilter === '__none__') return !account.group
-    return account.group === groupFilter
+    if (groupFilter === '__none__' && account.group) return false
+    if (groupFilter !== 'all' && groupFilter !== '__none__' && account.group !== groupFilter) return false
+    if (!keyword) return true
+    return [account.alias, account.name, account.group, account.note]
+      .some(field => typeof field === 'string' && field.toLowerCase().includes(keyword))
   })
   const sorted = sortAccounts(filtered)
   const recommendedId = sortMode === 'expiry'
@@ -1872,10 +1937,12 @@ function render() {
     listHeader.hidden = true
     const empty = element('div', undefined, 'empty')
     if (accounts.length > 0) {
-      empty.append(element('strong', '当前分组暂无账号'))
-      empty.append(element('p', '切换分组筛选可查看其他账号。'))
+      empty.append(element('strong', keyword ? '没有匹配的账号' : '当前分组暂无账号'))
+      empty.append(element('p', keyword ? '尝试清空关键词或切换分组筛选。' : '切换分组筛选可查看其他账号。'))
       empty.append(button('显示全部', () => {
         groupFilter = 'all'
+        searchQuery = ''
+        searchInput.value = ''
         savePreference(GROUP_KEY, groupFilter)
         render()
       }))
@@ -1889,6 +1956,20 @@ function render() {
 
   listHeader.hidden = false
   accountCount.textContent = String(sorted.length)
+  const pendingCheckin = sorted.filter(account => account.checkin === 'pending').length
+  const pendingActivity = sorted.filter(account => account.activity === 'pending').length
+  const pendingRewards = sorted.filter(account =>
+    account.travel === 'arrived' || (Array.isArray(account.redeemableTiers) && account.redeemableTiers.length > 0)).length
+  const expiringSoon = sorted.filter(account => {
+    const left = daysLeft(account.earliestExpiresAt)
+    return left !== null && left <= 3
+  }).length
+  listSummary.replaceChildren()
+  if (pendingCheckin > 0) listSummary.append(element('span', `待签到 ${pendingCheckin}`, 'summary-pill'))
+  if (pendingActivity > 0) listSummary.append(element('span', `待活跃 ${pendingActivity}`, 'summary-pill'))
+  if (pendingRewards > 0) listSummary.append(element('span', `待领奖 ${pendingRewards}`, 'summary-pill'))
+  if (expiringSoon > 0) listSummary.append(element('span', `临期 ${expiringSoon}`, 'summary-pill is-urgent'))
+  listSummary.hidden = listSummary.childElementCount === 0
   const totalCredits = sorted.reduce((sum, account) => {
     const value = Number(account.credits)
     return Number.isFinite(value) ? sum + value : sum
@@ -1923,6 +2004,7 @@ function askConfirm(action, id) {
 
 async function runAction(action) {
   busy = true
+  activeAction = action
   pending = null
   setStatus(ACTION_STATUS[action.action] ?? '正在处理…')
   render()
@@ -1934,6 +2016,7 @@ async function runAction(action) {
     setStatus(`操作失败：${error.message}`)
   } finally {
     busy = false
+    activeAction = null
     render()
   }
 }
@@ -2024,9 +2107,9 @@ async function startLogin() {
     note: null
   }
   login = attempt
+  setStatus('')
   renderLoginPanel()
   render()
-  setStatus('正在创建 CodeBuddy 登录会话…')
   try {
     const started = await orca.plugin.request('accounts.loginStart', {}, {
       timeoutMs: 30000,
@@ -2038,7 +2121,6 @@ async function startLogin() {
     attempt.phase = 'waiting'
     attempt.startedAt = Date.now()
     renderLoginPanel()
-    setStatus('请在浏览器完成 CodeBuddy 登录，完成后会自动保存凭证')
     void tryOpenLoginUrl(attempt)
     void pollLogin(attempt)
   } catch (error) {
@@ -2088,6 +2170,7 @@ async function loadAccounts() {
   }
 }
 
+statusClose.addEventListener('click', () => setStatus(''))
 loginButton.addEventListener('click', () => void startLogin())
 loginOpenButton.addEventListener('click', () => {
   if (login) void tryOpenLoginUrl(login, true)
@@ -2108,6 +2191,10 @@ sortSelect.addEventListener('change', () => {
 groupSelect.addEventListener('change', () => {
   groupFilter = groupSelect.value
   savePreference(GROUP_KEY, groupFilter)
+  render()
+})
+searchInput.addEventListener('input', () => {
+  searchQuery = searchInput.value
   render()
 })
 

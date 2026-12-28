@@ -53,7 +53,8 @@ import {
   resolveTone,
   STATUS_BAR_ITEM_ID,
   STORAGE_CACHE_KEY,
-  STORAGE_CHECKIN_KEY
+  STORAGE_CHECKIN_KEY,
+  truncateTooltip
 } from './config.ts'
 import type { ActivityLottery, ActivityRedemptionStatus, CreditUsagePage, TravelBuddy, TravelLocation, TravelStatus } from './protocol.ts'
 import * as workerModule from './index.ts'
@@ -1007,6 +1008,30 @@ describe('config helpers', () => {
     assert.ok(tooltip.includes('今日活跃: 已点亮'))
     assert.ok(tooltip.includes('危险阈值'))
     assert.ok(tooltip.includes('最近刷新失败: 网络超时'))
+  })
+
+  test('includes travel, redeemable tiers, and truncates long tooltip with ellipsis', () => {
+    const tooltip = buildTooltip({
+      cache: { credits: 200, formatted: '200', updatedAt: MOCK_NOW_MS, accountName: 'ming' },
+      travel: {
+        date: MOCK_TODAY,
+        state: 'arrived',
+        dailyLimitReached: false,
+        noBuddy: false,
+        locationName: '咖啡馆',
+        updatedAt: MOCK_NOW_MS
+      },
+      redeemableTiers: ['7d', '14d'],
+      todayDate: MOCK_TODAY,
+      lastError: null,
+      refreshing: false,
+      config: parseConfig({})
+    })
+    assert.ok(tooltip.includes('猫猫旅行: 已到达（咖啡馆），待领取奖励'))
+    assert.ok(tooltip.includes('连登奖励: 可兑换 7天 / 14天'))
+    const truncated = truncateTooltip('a'.repeat(300), 256)
+    assert.equal(truncated.length, 256)
+    assert.ok(truncated.endsWith('…'))
   })
 })
 

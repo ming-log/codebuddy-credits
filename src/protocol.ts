@@ -10,6 +10,7 @@ export type AccountView = {
   saved: boolean
   balance: string | null
   credits: number | null
+  balanceTone?: 'neutral' | 'warning' | 'danger'
   plan: PlanInfo | null
   packages: CreditPackage[]
   earliestExpiresAt: number | null

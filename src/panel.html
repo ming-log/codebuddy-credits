@@ -29,7 +29,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
           保存当前
         </button>
-        <label class="btn">
+        <label id="import-label" class="btn">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 20h14" /></svg>
           导入
           <input id="import-files" type="file" accept=".info,.json,application/json" multiple />
@@ -67,12 +67,22 @@
             <option value="all">全部分组</option>
           </select>
         </label>
+        <label id="search-field" class="filter-field filter-search" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+          <input id="search-query" type="search" placeholder="筛选账号、分组或备注…" aria-label="筛选账号" />
+        </label>
       </div>
       <datalist id="group-options"></datalist>
-      <p id="status" class="status" role="status" aria-live="polite" hidden></p>
+      <div id="status" class="status" role="status" aria-live="polite" hidden>
+        <span id="status-text" class="status-text"></span>
+        <button id="status-close" class="status-close" type="button" aria-label="关闭提示" title="关闭">×</button>
+      </div>
       <div id="list-header" class="list-header" hidden>
-        <span><strong id="account-count">0</strong> 个账号</span>
-        <span>总积分 <strong id="account-total">0</strong></span>
+        <div class="list-header-left">
+          <span><strong id="account-count">0</strong> 个账号</span>
+          <div id="list-summary" class="list-summary" hidden></div>
+        </div>
+        <span class="list-header-total">总积分 <strong id="account-total">0</strong></span>
       </div>
       <section id="accounts" aria-label="账号列表"></section>
     </main>
