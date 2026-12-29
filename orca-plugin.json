@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "codebuddy-credits",
   "name": "CodeBuddy 积分余额（非官方）",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "面向 CodeBuddy CLI 的非官方 Orca 插件，提供插件内登录、可选的 WorkBuddy 桌面端凭证同步、多账号管理、积分余额、套餐与消耗明细、每日签到、自动刷活跃、活跃日历、补签、连登奖励自动兑换与抽奖、猫猫自动旅行、邀请链接与记录和凭证续期。",
   "author": {
     "name": "ming",

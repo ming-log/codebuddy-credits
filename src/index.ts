@@ -1,6 +1,6 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
-  AuthRejectedError, canRenewAuth, claimTravelReward, departTravel, fetchActivityCalendar, fetchActivityStatus,
+  AuthRejectedError, SessionRevokedError, canRenewAuth, claimTravelReward, departTravel, fetchActivityCalendar, fetchActivityStatus,
   fetchActivityStreak, fetchActivityLottery, drawActivityLottery, fetchBuddyInfo, fetchCheckinStatus, fetchCreditBalance, fetchCreditUsage,
   fetchInviteInfo, fetchInviteRecords, fetchTravelConfig, fetchTravelStatus,
   redeemActivityTier, renewAuth, shouldRenewAuth, submitDailyCheckin, useActivityMakeupCard,
@@ -461,6 +461,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           }
           if (previous?.accessToken !== newest.accessToken) {
             state.renewError = null
+            state.balanceError = null
             state.nextRenewAttempt = 0
           }
         } catch (error) {
@@ -485,9 +486,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   const refreshCredentials = async (id: string, state: AccountState, force: boolean) => {
-    const auth = state.auth
+    let auth = state.auth
     if (!state.saved || !auth || state.pendingRenewal) return
     if (!force && (!config.autoRenew || !shouldRenewAuth(auth, deps.now()) || state.nextRenewAttempt > deps.now())) return
+    if (live && id === currentId) {
+      try {
+        const disk = await deps.readAuth({ customPath: config.authFilePath })
+        if (accountKey(disk) === id) {
+          const diskIsFresher =
+            (disk.lastRefreshTime ?? 0) > (auth.lastRefreshTime ?? 0) ||
+            (disk.accessToken !== auth.accessToken && (disk.lastRefreshTime ?? 0) >= (auth.lastRefreshTime ?? 0))
+          if (diskIsFresher) {
+            const savedDisk = await vault.save(disk)
+            live = { ...savedDisk, sourcePath: disk.sourcePath }
+            state.auth = savedDisk
+            state.renewError = null
+            state.balanceError = null
+            state.nextRenewAttempt = 0
+            auth = savedDisk
+            if (!force || !shouldRenewAuth(auth, deps.now())) return
+          }
+        }
+      } catch {
+        // Keep current in-memory auth when disk cannot be re-read.
+      }
+    }
     try {
       const renewed = await deps.renewAuth(auth, { now: deps.now })
       if (renewed.accountId !== id) throw new Error('续期后的账号身份不一致')
@@ -508,8 +531,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  const refreshBalance = async (state: AccountState, forcePackages = false): Promise<boolean> => {
-    if (!state.auth) return false
+  const refreshBalance = async (state: AccountState, forcePackages = false): Promise<'ok' | 'rejected' | 'revoked'> => {
+    if (!state.auth) return 'ok'
     try {
       const includePackages = forcePackages || state.packagesUpdatedAt === 0 || deps.now() - state.packagesUpdatedAt >= PACKAGE_DETAIL_REFRESH_MS
       const balance = await deps.fetchBalance(state.auth, { ...requestOptions, includePackages })
@@ -526,10 +549,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       if (balance.packagesError) state.packagesError = balance.packagesError
       state.balanceError = null
-      return false
+      return 'ok'
     } catch (error) {
       state.balanceError = safeError(error, state.auth)
-      return error instanceof AuthRejectedError
+      if (error instanceof SessionRevokedError) {
+        state.nextRenewAttempt = deps.now() + ERROR_COOLDOWN_MS
+        return 'revoked'
+      }
+      return error instanceof AuthRejectedError ? 'rejected' : 'ok'
     }
   }
 
@@ -931,8 +958,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!state.auth) continue
       await refreshCredentials(id, state, false)
       if (disposed) break
-      const rejected = await refreshBalance(state, forcePackages)
-      if (rejected && !disposed && config.autoRenew && state.saved && state.auth && canRenewAuth(state.auth) && state.nextRenewAttempt <= deps.now()) {
+      const balanceStatus = await refreshBalance(state, forcePackages)
+      if (balanceStatus === 'rejected' && !disposed && config.autoRenew && state.saved && state.auth && canRenewAuth(state.auth) && state.nextRenewAttempt <= deps.now()) {
         await refreshCredentials(id, state, true)
         await refreshBalance(state, true)
       }

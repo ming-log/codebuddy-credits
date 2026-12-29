@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   AuthRejectedError,
+  SessionRevokedError,
   buildUserAgent,
   CODEBUDDY_LOGIN_ACCOUNT_PENDING_CODE,
   CODEBUDDY_LOGIN_PENDING_CODE,
@@ -640,6 +641,89 @@ describe('multi-account management and renewal', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  test('adopts a fresher CLI token from disk before calling renewAuth to avoid refresh token reuse revocation', async () => {
+    const stale = sampleAccount('race-user', MOCK_NOW_MS, MOCK_NOW_MS - 1000)
+    const fresh = sampleAccount('race-user', MOCK_NOW_MS, MOCK_NOW_MS)
+    const id = stale.accountId!
+    let diskAuth = stale
+    let renewCalls = 0
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [id] },
+      secrets: { [`account:${id}`]: JSON.stringify(stale.session) },
+      settings: { autoCheckin: false, autoActivity: false, autoTravel: false, autoRenew: true }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => diskAuth,
+      renewAuth: async () => {
+        renewCalls++
+        throw new Error('should not renew with stale refresh token')
+      },
+      fetchBalance: async auth => {
+        if (auth.accessToken === stale.accessToken) {
+          // Simulate CodeBuddy CLI rotating the token on disk while the plugin request was in flight.
+          diskAuth = fresh
+          throw new AuthRejectedError('登录凭证已过期或无权限，请重新登录 CodeBuddy')
+        }
+        return { credits: 888, formatted: '888' }
+      },
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const snapshot = await worker.request('accounts.list', {})
+    assert.equal(renewCalls, 0)
+    assert.equal(snapshot.accounts[0].balance, '888')
+    assert.equal(snapshot.accounts[0].error, null)
+    await worker.deactivate()
+  })
+
+  test('detects server-revoked sessions (WWW-Authenticate & code 12153) and skips pointless refresh retry', async () => {
+    const auth = sampleAccount('revoked-user', MOCK_NOW_MS)
+    await assert.rejects(
+      () => fetchCreditBalance(auth, {
+        fetchImpl: async () => new Response('<html>401</html>', {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"' }
+        })
+      }),
+      error => error instanceof SessionRevokedError && /会话已被服务端吊销/.test(error.message)
+    )
+    await assert.rejects(
+      () => renewAuth(auth, {
+        now: () => MOCK_NOW_MS,
+        fetchImpl: async () => new Response(JSON.stringify({
+          code: 12153,
+          msg: '12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)'
+        }), { status: 401, headers: { 'content-type': 'application/json' } })
+      }),
+      error => error instanceof SessionRevokedError && /会话已被服务端吊销/.test(error.message)
+    )
+
+    const id = auth.accountId!
+    let renewCalls = 0
+    const host = mockHost({
+      storage: { [ACCOUNT_IDS_KEY]: [id] },
+      secrets: { [`account:${id}`]: JSON.stringify(auth.session) },
+      settings: { autoCheckin: false, autoActivity: false, autoTravel: false, autoRenew: true }
+    })
+    workerModule.setRuntimeDepsForTest({
+      schedulePoll: false,
+      now: () => MOCK_NOW_MS,
+      readAuth: async () => auth,
+      renewAuth: async () => { renewCalls++; return auth },
+      fetchBalance: async () => { throw new SessionRevokedError('会话已被服务端吊销，请重新登录 CodeBuddy（避免多进程/多端同时刷新同一账号）') },
+      fetchCheckinStatus: async () => CHECKED_IN_STATUS
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.command('refresh')
+    const snapshot = await worker.request('accounts.list', {})
+    assert.equal(renewCalls, 0)
+    assert.match(snapshot.accounts[0].error ?? '', /会话已被服务端吊销/)
+    await worker.deactivate()
   })
 
   test('returns a saved account invite link through the panel bridge', async () => {

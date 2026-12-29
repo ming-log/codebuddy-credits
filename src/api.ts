@@ -73,6 +73,7 @@ export const CODEBUDDY_LOGIN_PENDING_CODE = 11217
 export const CODEBUDDY_LOGIN_ACCOUNT_PENDING_CODE = 12151
 export const DEFAULT_TIMEOUT_MS = 8000
 export class AuthRejectedError extends Error {}
+export class SessionRevokedError extends AuthRejectedError {}
 export const AUTH_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000
 const AUTH_REFRESH_WINDOW_MS = 7 * AUTH_REFRESH_INTERVAL_MS
 
@@ -99,6 +100,7 @@ export async function renewAuth(auth: AuthInfo, options: ApiRequestOptions = {})
     {
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      'User-Agent': buildUserAgent(options.platform ?? process.platform),
       Authorization: `Bearer ${auth.accessToken}`,
       'X-Domain': auth.domain,
       'X-User-Id': auth.accountId!.split(':')[1],
@@ -109,6 +111,14 @@ export async function renewAuth(auth: AuthInfo, options: ApiRequestOptions = {})
     options
   )
   if (response.status === 401 || response.status === 403) {
+    const rawMsg = typeof response.body?.msg === 'string' ? response.body.msg : ''
+    const isRevoked =
+      response.body?.code === 12153 ||
+      /revoked/i.test(rawMsg) ||
+      /session has been revoked/i.test(response.wwwAuthenticate ?? '')
+    if (isRevoked) {
+      throw new SessionRevokedError('会话已被服务端吊销，请重新登录并保存账号（避免多进程/多端同时刷新同一账号）')
+    }
     throw new Error('刷新凭证已失效，请重新登录并保存账号')
   }
   if (!response.ok) throw new Error(`凭证续期失败 (HTTP ${response.status})`)
@@ -420,6 +430,7 @@ interface JsonResponse {
   status: number
   ok: boolean
   body: Record<string, unknown> | null
+  wwwAuthenticate?: string | null
 }
 
 type HttpMethod = 'GET' | 'POST'
@@ -447,6 +458,9 @@ async function requestJson(
     ...extraHeaders
   }, body, options)
   if (response.status === 401 || (response.status === 403 && !allowForbidden)) {
+    if (/session has been revoked/i.test(response.wwwAuthenticate ?? '')) {
+      throw new SessionRevokedError('会话已被服务端吊销，请重新登录 CodeBuddy（避免多进程/多端同时刷新同一账号）')
+    }
     throw new AuthRejectedError('登录凭证已过期或无权限，请重新登录 CodeBuddy')
   }
   return response
@@ -514,7 +528,12 @@ async function fetchRequest(
     } catch {
       parsed = null
     }
-    return { status: response.status, ok: response.ok, body: parsed }
+    return {
+      status: response.status,
+      ok: response.ok,
+      body: parsed,
+      wwwAuthenticate: response.headers?.get?.('www-authenticate') ?? null
+    }
   } catch (err) {
     if (timedOut) throw new Error(`请求接口超时 (${Math.round(timeoutMs / 1000)}s)`)
     if (err instanceof Error) throw err
@@ -573,7 +592,9 @@ function httpsRequestRaw(
         response.setEncoding('utf8')
         response.on('data', chunk => { raw += chunk })
         response.on('end', () => {
-          finish(() => resolve({ status, ok: status >= 200 && status < 300, body: parseJsonBody(raw) }))
+          const rawAuth = response.headers['www-authenticate']
+          const wwwAuthenticate = Array.isArray(rawAuth) ? rawAuth.join(', ') : (rawAuth ?? null)
+          finish(() => resolve({ status, ok: status >= 200 && status < 300, body: parseJsonBody(raw), wwwAuthenticate }))
         })
         response.on('error', error => finish(() => reject(error)))
       })
